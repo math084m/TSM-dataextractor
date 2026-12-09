@@ -220,12 +220,17 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   average sale); **Hold** when the cheapest listing is more than 20% under fair value. Flags: concentrated (≥10% of item
   value), slow to sell (≥25% of a day of EU sales), falling (≤−10% in 7d), below cost (>1% under cost basis), undercut,
   and no sales data.
-- **Market analysis:** flip finder over tracked items. Buy = realm min buyout (the single cheapest listing in TSM's latest
-  scan; quantity unknown, so check the AH). Sell estimate = conservative (lowest of realm market, realm recent and EU average
-  sale price), blend (middle of the three) or realm market value. Profit = sell − 5% AH cut − buy − expected 8h deposit loss
-  (20% of vendor price × (1 / EU sale rate − 1) failed posts). Filters: min ROI (20%), min profit (1s), min EU sold/day (1)
-  and min sale rate (10%). Confidence reflects how many price sources exist and how much they agree; ⚠ flags falling
-  prices, EU-only estimates, unknown vendor price and thin markets.
+- **Market analysis (trade signals):** position trading on tracked items using robust Bollinger bands, Wilder RSI(14),
+  a volatility stop and fixed-fractional sizing. Fair value = median of the 3-day median realm min buyout, the 3-day median
+  market value and the EU average sale price; σ = robust (MAD) volatility of log min buyout. **Buy** (a limit order: buy up
+  to Qty at ≤ the shown price) needs the price ≥ 20% (or 2σ) under fair value, expected ROI after the 5% cut ≥ 15%,
+  RSI ≤ 35, no new low in the latest scan, and ≥ 1 EU sale/day at ≥ 10% sale rate. Size = 2% of equity (liquid gold +
+  holdings after the cut) at risk against a stop of max(15%, 3σ), capped at 25% of equity and 25% of a day of EU sales,
+  and never spending below **Keep at least** (default 150g, saved in the browser). Spendable gold goes to the best expected
+  ROI first. Items need 12 realm scans (1 day) before they can signal. The **signal log** replays every stored scan of the
+  last 48 hours, so it shows what started or ended while you were away. On **Risk & selling**, held items with a known
+  buy price get an exit signal: take profit (net ≥ cost + 15%), sell spike (price above the upper band), stop loss, time stop
+  (10 days), or hold. Trends on Tracked items and Risk use the realm min buyout over 24h/48h.
 
 Clicking an item opens its breakdown with a **price history** chart (7 days, 30 days or all): realm market value and
 lowest buyout per 2-hour scan (daily averages/lows once rolled up), the EU region average sale price, and your own buys and

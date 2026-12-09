@@ -21,7 +21,7 @@ public class CostBasisTests
             ]));
 
         // 80 TSM units (30 @20 + 50 @10), then dated lot first (15 @7), then 5 of the undated lot.
-        Assert.Equal(new ItemCost("i:3464", 100, 80, 1100m, 20, 130m, 0), cost);
+        Assert.Equal(new ItemCost("i:3464", 100, 80, 1100m, 20, 130m, 0) { HeldSince = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc) }, cost);
     }
 
     [Fact]
@@ -34,8 +34,8 @@ public class CostBasisTests
 
         Assert.Equal(
         [
-            new ItemCost("i:1", 5, 5, 900m, 0, 0m, 0),
-            new ItemCost("i:2", 4, 0, 0m, 1, 50m, 3),
+            new ItemCost("i:1", 5, 5, 900m, 0, 0m, 0) { HeldSince = Now.AddDays(-1) },
+            new ItemCost("i:2", 4, 0, 0m, 1, 50m, 3) { HeldSince = Now },
             new ItemCost("i:3", 3, 0, 0m, 0, 0m, 3),
         ], costs);
     }

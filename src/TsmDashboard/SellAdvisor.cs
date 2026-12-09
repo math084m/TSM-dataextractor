@@ -35,6 +35,6 @@ public static class SellAdvisor
             { } high when high > max => (max, "Cheapest listing is over 2× fair value: capped at 2× fair"),
             { } other => (Math.Max(floor, other - 1), "Undercut the cheapest listing by 1c")
         };
-        return new SellAdvice("post", post, post - (long)Math.Floor(post * DealFinder.AuctionCut), fair, floor, competitor, reason);
+        return new SellAdvice("post", post, post - (long)Math.Floor(post * TradingEngine.AuctionCut), fair, floor, competitor, reason);
     }
 }

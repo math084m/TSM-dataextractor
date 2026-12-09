@@ -12,7 +12,7 @@ public sealed record ItemPrice(string EntityType, long EntityId, string? Name, l
     public decimal? SoldPerDay { get; init; }
     public decimal? SaleRate { get; init; }
 
-    /// <summary>Realm market value change over the last 7 days of stored scans (tracked items only).</summary>
+    /// <summary>Realm min buyout change from the first to the latest scan in the last 48 hours (tracked items only).</summary>
     public decimal? TrendChange { get; init; }
 
     public SellAdvice? Advice { get; init; }
@@ -20,7 +20,7 @@ public sealed record ItemPrice(string EntityType, long EntityId, string? Name, l
 public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateTime AddedAt, long? RealmMarketValue, long? RealmMinBuyout,
     long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate)
 {
-    /// <summary>Realm market value of each scan in the last 7 days, oldest first.</summary>
+    /// <summary>Realm min buyout of each scan in the last 48 hours, oldest first.</summary>
     public IReadOnlyList<long> Trend { get; init; } = [];
 
     /// <summary>Time of the first scan in <see cref="Trend"/>.</summary>
@@ -35,8 +35,9 @@ public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateT
     /// <summary>When the realm scan was taken.</summary>
     public DateTime? ScannedAt { get; init; }
 
-    /// <summary>Change from the first to the last scan in <see cref="Trend"/>, e.g. 0.12 = +12%. Null with under two scans.</summary>
-    public decimal? TrendChange => Trend.Count >= 2 && Trend[0] > 0 ? Math.Round((decimal)Trend[^1] / Trend[0] - 1, 4) : null;
+    /// <summary>Min buyout change over 24h and 48h (median of the last 3 scans vs scans around then). Null without enough history.</summary>
+    public decimal? Change24h { get; init; }
+    public decimal? TrendChange { get; init; }
 }
 public sealed record WhitelistData(bool Enabled, DateTime UpdatedAt, IReadOnlyList<WhitelistItem> Items);
 public sealed record MarketItem(int ItemId, string? Name, long? RealmMarketValue, long? RealmMinBuyout, long? RegionMarketValue,
@@ -363,14 +364,14 @@ public sealed class DashboardStore : IAsyncDisposable
                        e.entity_type='item' AND EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id=e.entity_id),
                        NULLIF(p.market_value,0), NULLIF(p.recent,0), NULLIF(r.avg_sale_price,0), r.sold_per_day, r.sale_rate,
                        (SELECT round(last_value::numeric / first_value - 1, 4) FROM (
-                            SELECT (array_agg(ap.market_value ORDER BY s.updated_at))[1] AS first_value,
-                                   (array_agg(ap.market_value ORDER BY s.updated_at DESC))[1] AS last_value, count(*) AS scans
+                            SELECT (array_agg(ap.min_buyout ORDER BY s.updated_at))[1] AS first_value,
+                                   (array_agg(ap.min_buyout ORDER BY s.updated_at DESC))[1] AS last_value, count(*) AS scans
                             FROM snapshots s
                             JOIN data_sources ds ON ds.id=s.data_source_id
                             JOIN auction_prices ap ON ap.snapshot_id=s.id AND ap.entity_id=e.entity_id
                             WHERE e.entity_type='item' AND ds.game_type=@game AND ds.region=@region AND ds.realm=@realm
                               AND ds.scope='realm' AND ds.entity_type='item'
-                              AND s.updated_at >= now() - interval '7 days' AND ap.market_value > 0) t
+                              AND s.updated_at >= now() - interval '48 hours' AND ap.min_buyout > 0) t
                         WHERE scans >= 2)
                 FROM entities e
                 LEFT JOIN latest_auction_prices p ON p.game_type=e.game_type AND p.entity_type=e.entity_type
@@ -541,6 +542,35 @@ public sealed class DashboardStore : IAsyncDisposable
         return new MarketItemPage(page, PageSize, total, items);
     }
 
+    /// <summary>Last 7 days of realm scans plus the EU anchor for every tracked item, for <see cref="TradingEngine"/>.</summary>
+    public async Task<(IReadOnlyList<MarketSeries> Items, DateTime? ScannedAt)> ReadTradingSeriesAsync(CancellationToken ct)
+    {
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        var scans = new Dictionary<int, List<ScanPoint>>();
+        await using (var command = Scoped(connection, """
+            SELECT p.entity_id, s.updated_at, NULLIF(p.min_buyout,0), NULLIF(p.market_value,0)
+            FROM snapshots s
+            JOIN data_sources ds ON ds.id=s.data_source_id
+            JOIN auction_prices p ON p.snapshot_id=s.id
+            WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
+              AND s.updated_at >= now() - interval '7 days' AND p.entity_id IN (SELECT item_id FROM item_whitelist)
+            ORDER BY p.entity_id, s.updated_at
+            """))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            while (await reader.ReadAsync(ct))
+            {
+                var id = reader.GetInt32(0);
+                if (!scans.TryGetValue(id, out var list)) scans[id] = list = [];
+                list.Add(new ScanPoint(reader.GetDateTime(1), NullableLong(reader, 2), NullableLong(reader, 3)));
+            }
+        }
+
+        var items = (await ReadWhitelistAsync(ct)).Items;
+        return ([.. items.Select(item => new MarketSeries(item.ItemId, item.Name, item.Note, scans.GetValueOrDefault(item.ItemId) ?? [],
+            item.RegionAvgSale, item.SoldPerDay, item.SaleRate))], items.Max(item => item.ScannedAt));
+    }
+
     /// <summary>Whitelist switch and tracked items with their current realm and region prices.</summary>
     public async Task<WhitelistData> ReadWhitelistAsync(CancellationToken ct)
     {
@@ -580,14 +610,14 @@ public sealed class DashboardStore : IAsyncDisposable
             }
         }
 
-        var trends = new Dictionary<int, (DateTime Start, List<long> Values)>();
+        var trends = new Dictionary<int, List<ScanPoint>>();
         await using (var command = Scoped(connection, """
-            SELECT p.entity_id, s.updated_at, p.market_value
+            SELECT p.entity_id, s.updated_at, p.min_buyout
             FROM snapshots s
             JOIN data_sources ds ON ds.id=s.data_source_id
             JOIN auction_prices p ON p.snapshot_id=s.id
             WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
-              AND s.updated_at >= now() - interval '7 days' AND p.market_value > 0
+              AND s.updated_at >= now() - interval '51 hours' AND p.min_buyout > 0
               AND p.entity_id IN (SELECT item_id FROM item_whitelist)
             ORDER BY p.entity_id, s.updated_at
             """))
@@ -596,13 +626,21 @@ public sealed class DashboardStore : IAsyncDisposable
             while (await reader.ReadAsync(ct))
             {
                 var id = reader.GetInt32(0);
-                if (!trends.TryGetValue(id, out var trend)) trends[id] = trend = (reader.GetDateTime(1), []);
-                trend.Values.Add(reader.GetInt64(2));
+                if (!trends.TryGetValue(id, out var points)) trends[id] = points = [];
+                points.Add(new ScanPoint(reader.GetDateTime(1), reader.GetInt64(2), null));
             }
         }
 
-        items = items.Select(item => trends.TryGetValue(item.ItemId, out var trend)
-            ? item with { Trend = trend.Values, TrendStart = trend.Start } : item).ToList();
+        items = items.Select(item =>
+        {
+            if (!trends.TryGetValue(item.ItemId, out var points)) return item;
+            var shown = points.Where(p => p.At >= points[^1].At.AddHours(-48)).ToList();
+            return item with
+            {
+                Trend = [.. shown.Select(p => p.MinBuyout!.Value)], TrendStart = shown[0].At,
+                Change24h = TradingEngine.Change(points, TimeSpan.FromHours(24)), TrendChange = TradingEngine.Change(points, TimeSpan.FromHours(48))
+            };
+        }).ToList();
         return new WhitelistData(enabled, updatedAt, items);
     }
 

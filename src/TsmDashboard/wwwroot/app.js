@@ -7,7 +7,7 @@ const symbols = { bags: "\u25a7", bank: "\u25c8", mail: "\u2709", auctions: "\u2
 const kinds = { buy: "Purchase", sale: "Sale", expired: "Expired", cancelled: "Cancelled", income: "Income", expense: "Expense" };
 const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0,
   sorts: { inventory: { key: "value", dir: "desc" }, auctions: { key: "value", dir: "desc" }, tracked: { key: "name", dir: "asc" },
-    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" }, deals: { key: "profit", dir: "desc" }, risk: { key: "value", dir: "desc" } } };
+    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" }, risk: { key: "value", dir: "desc" }, trading: { key: "status", dir: "desc" } } };
 // Columns that sort A-Z first; every other column starts highest/newest first.
 const ascendingFirst = new Set(["name", "item", "character", "note", "kind"]);
 
@@ -163,12 +163,12 @@ function route() {
     risk: ["Risk & selling", "KNOW YOUR EXPOSURE", "What could hurt, and what to post.", "Concentration, liquidity and price risk on what you hold, with a posting price per item."],
     trading: ["Trading ledger", "FOLLOW THE GOLD", "The story behind your gold.", "Purchases, sales, and the details that matter."],
     tracked: ["Tracked items", "CHOOSE WHAT TO WATCH", "Your watchlist.", "Items whose 2-hour realm price history is kept."],
-    deals: ["Market analysis", "FIND THE FLIPS", "Buy low. Sell right.", "Tracked items listed below what they usually sell for."]
+    deals: ["Market analysis", "BUY THE DIP, SELL THE TARGET", "Trade signals.", "Tracked items in a confirmed dip, sized to your gold, plus what fired while you were away."]
   }[state.tab];
   for (const [id, value] of [["breadcrumb", text[0]], ["eyebrow", text[1]], ["page-title", text[2]], ["page-description", text[3]]]) $(id).textContent = value;
   document.title = `Gilded | ${text[0]}`;
   if (state.data && state.tab === "trading") loadTrades();
-  if (state.tab === "deals") loadDeals();
+
 }
 
 async function refresh() {
@@ -193,6 +193,7 @@ async function refresh() {
     $("price-warning").hidden = state.data.pricesAvailable;
     $("read-at").textContent = `Read from database ${dateTime(state.data.readAt)}`;
     render();
+    loadTrading();
     await Promise.all([loadPulse(), loadWhitelist()]);
     if (state.tab === "trading") await loadTrades();
   } catch (error) {
@@ -469,7 +470,7 @@ function createTable(headers, sort) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend|^Buy$|Sell estimate|Deposit risk|Profit|ROI|Confidence|^Units$|^Share$|EU demand|Cheapest|Post at|Net \/|vs cost|^Value$/i.test(headers[index]) ? "numeric" : "");
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend|^Buy$|Sell estimate|Deposit risk|Profit|ROI|Confidence|^Units$|^Share$|EU demand|Cheapest|Post at|Net \/|vs cost|^Value$|Price now|Fair value|Buy \u2264|^24h$|^RSI$|^Price$/i.test(headers[index]) ? "numeric" : "");
     const key = sort?.keys[index];
     if (!key) {
       th.textContent = headers[index];
@@ -824,7 +825,7 @@ const amountCell = copper => { const cell = node("td", "numeric"); cell.append(m
 const salesCells = entry => [
   node("td", "numeric quantity", entry.soldPerDay === null ? "\u2014" : number(Math.round(entry.soldPerDay * 10) / 10)),
   node("td", "numeric", entry.saleRate === null ? "\u2014" : `${Math.round(entry.saleRate * 100)}%`)];
-// Realm market value per scan over the last 7 days as a sparkline plus first-to-last change; within ±3% counts as flat.
+// Realm min buyout per scan over the last 48 hours as a sparkline plus the 48h change; within ±3% counts as flat.
 function trendCell(entry) {
   const cell = node("td", "numeric trend-cell");
   const values = entry.trend || [];
@@ -843,7 +844,7 @@ function trendCell(entry) {
   const percent = `${change > 0 ? "+" : ""}${(change * 100).toFixed(Math.abs(change) < 0.1 ? 1 : 0)}%`;
   const label = node("span", `trend-badge ${direction}`, `${direction === "up" ? "\u25b2" : direction === "down" ? "\u25bc" : "\u25ac"} ${percent}`);
   cell.classList.add(direction);
-  cell.title = `Realm market ${shortMoney(values[0])} \u2192 ${shortMoney(values[values.length - 1])} since ${dateTime(entry.trendStart)} (${values.length} scans)`;
+  cell.title = `Min buyout ${shortMoney(values[0])} \u2192 ${shortMoney(values[values.length - 1])} since ${dateTime(entry.trendStart)} (${values.length} scans)`;
   cell.append(svg, label);
   return cell;
 }
@@ -881,7 +882,7 @@ function riskPositions() {
     if (position.share >= riskLimits.concentration) position.flags.push(["concentrated", "Concentrated", `${Math.round(position.share * 100)}% of your item value`]);
     if (position.demand >= riskLimits.demand) position.flags.push(["slow", "Slow to sell", `You hold ${Math.round(position.demand * 100)}% of a full day of EU-wide sales`]);
     if (position.soldPerDay === null && position.value) position.flags.push(["unknown", "No sales data", "No EU sales data: liquidity unknown"]);
-    if (position.trendChange !== null && position.trendChange <= riskLimits.falling) position.flags.push(["falling", "Falling", `Realm price ${Math.round(position.trendChange * 100)}% over 7 days`]);
+    if (position.trendChange !== null && position.trendChange <= riskLimits.falling) position.flags.push(["falling", "Falling", `Realm min buyout ${Math.round(position.trendChange * 100)}% over 48 hours`]);
     if (position.margin !== null && position.margin < -0.01 * position.basis.value) position.flags.push(["loss", "Below cost", "Posting price after the 5% cut is more than 1% under your cost basis"]);
     if (position.advice?.action === "hold") position.flags.push(["hold", "Undercut", position.advice.reason]);
   }
@@ -911,13 +912,15 @@ function renderRisk() {
   $("risk-meta").textContent = `${number(positions.length)} positions \u00b7 ${state.character || "all characters"}`;
   if (!positions.length) { $("risk-table").replaceChildren(empty("Nothing to assess", "No sellable items for this character.")); return; }
 
-  const table = createTable(["Item", "Units", "Value", "Share", "7d trend", "EU demand held", "Cheapest listing", "Post at", "Net / unit", "vs cost", "Risks"],
-    { name: "risk", keys: ["name", "units", "value", "share", "trend", "demand", "cheapest", "post", "net", "margin", "risks"], onSort: renderRisk });
+  const table = createTable(["Item", "Signal", "Units", "Value", "Share", "48h trend", "EU demand held", "Cheapest listing", "Post at", "Net / unit", "vs cost", "Risks"],
+    { name: "risk", keys: ["name", "signal", "units", "value", "share", "trend", "demand", "cheapest", "post", "net", "margin", "risks"], onSort: renderRisk });
+  const exitRank = { take: 5, spike: 4, stop: 3, time: 2, hold: 1 };
+  for (const position of positions) position.exit = exitSignal(position);
   sortRows(positions, state.sorts.risk, {
     name: itemName, units: position => position.sellable, value: position => position.value, share: position => position.share,
     trend: position => position.trendChange, demand: position => position.demand, cheapest: position => position.advice?.competitor ?? null,
     post: position => position.advice?.postAt ?? null, net: position => position.advice?.netAfterCut ?? null, margin: position => position.margin,
-    risks: position => position.flags.length || null
+    risks: position => position.flags.length || null, signal: position => exitRank[position.exit?.[0]] ?? null
   });
   for (const position of positions) {
     const row = node("tr");
@@ -949,83 +952,129 @@ function renderRisk() {
       flag.title = title;
       risks.append(flag);
     }
-    row.append(name, units, amountCell(position.value), node("td", "numeric", position.share === null ? "\u2014" : `${(position.share * 100).toFixed(1)}%`),
+    const exit = node("td");
+    if (position.exit) {
+      const badge = node("span", `signal-badge ${position.exit[0]}`, position.exit[1]);
+      badge.title = position.exit[2];
+      exit.append(badge);
+    } else exit.append(node("span", "trend-empty", "\u2014"));
+    if (!position.exit) exit.title = "No recorded buy price: add one in the item breakdown to get exit signals";
+    row.append(name, exit, units, amountCell(position.value), node("td", "numeric", position.share === null ? "\u2014" : `${(position.share * 100).toFixed(1)}%`),
       trend, demand, amountCell(advice?.competitor ?? null), post, amountCell(advice?.netAfterCut ?? null), margin, risks);
     table.tBodies[0].append(row);
   }
   $("risk-table").replaceChildren(table);
 }
 
-async function loadDeals() {
-  const version = state.dealVersion = (state.dealVersion || 0) + 1;
-  const value = (id, scale, fallback) => {
-    const parsed = Number($(id).value);
-    return $(id).value.trim() !== "" && Number.isFinite(parsed) && parsed >= 0 ? parsed * scale : fallback;
-  };
-  const query = new URLSearchParams({ model: $("deal-model").value, minRoi: value("deal-roi", 0.01, 0.2),
-    minProfit: Math.round(value("deal-profit", 100, 100)), minSold: value("deal-sold", 1, 1), minRate: Math.min(1, value("deal-rate", 0.01, 0.1)) });
-  $("deal-meta").textContent = "Scanning tracked items\u2026";
-  $("deal-error").hidden = true;
+function reserveCopper() {
+  const gold = Number($("trading-reserve").value);
+  return Number.isFinite(gold) && gold >= 0 ? Math.round(gold * 10000) : 1500000;
+}
+
+async function loadTrading() {
+  if (!state.data) return;
+  const version = state.tradingVersion = (state.tradingVersion || 0) + 1;
+  const liquid = liquidGold().copper;
+  const equity = liquid + Math.round(riskPositions().holdings * 0.95);
+  $("trading-error").hidden = true;
   try {
-    const data = await request(`/api/deals?${query}`);
-    if (version !== state.dealVersion) return;
-    state.deals = data;
-    $("deal-count").textContent = number(data.deals.length);
-    renderDeals();
+    const data = await request(`/api/trading?${new URLSearchParams({ liquid, equity, reserve: reserveCopper() })}`);
+    if (version !== state.tradingVersion) return;
+    state.trading = data;
+    state.tradingSignals = new Map(data.signals.map(signal => [signal.itemId, signal]));
+    $("deal-count").textContent = number(data.signals.filter(signal => signal.status === "buy").length);
+    renderTrading();
+    renderRisk();
   } catch (error) {
-    if (version !== state.dealVersion) return;
-    $("deal-meta").textContent = "";
-    $("deal-error").textContent = error.message;
-    $("deal-error").hidden = false;
-    $("deal-table").replaceChildren();
+    if (version !== state.tradingVersion) return;
+    $("trading-error").textContent = error.message;
+    $("trading-error").hidden = false;
   }
 }
 
-function renderDeals() {
-  const data = state.deals;
+const statusLabels = { buy: "Buy", watch: "Watch", neutral: "Neutral", warming: "Warming up", illiquid: "Illiquid", unlisted: "No listing", none: "No signal" };
+const percent = (value, digits = 0) => value === null || value === undefined ? "\u2014" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(digits)}%`;
+
+function renderTrading() {
+  const data = state.trading;
   if (!data) return;
-  const scanned = data.scannedAt ? ` \u00b7 realm scan ${dateTime(data.scannedAt)}` : "";
-  $("deal-meta").textContent = `${number(data.deals.length)} deal${data.deals.length === 1 ? "" : "s"} among ${number(data.scanned)} tracked items${scanned}`;
-  if (!data.deals.length) {
-    $("deal-table").replaceChildren(empty("No deals right now", "Nothing tracked is listed far enough below its usual price. Loosen the filters or check after the next scan."));
+  const budget = data.budget;
+  const counts = data.signals.reduce((all, signal) => ({ ...all, [signal.status]: (all[signal.status] || 0) + 1 }), {});
+  const allocated = data.signals.filter(signal => signal.status === "buy").reduce((sum, signal) => sum + signal.quantity * signal.limitPrice, 0);
+  $("trading-metrics").replaceChildren(
+    metric("Spendable gold", money(data.spendable), `${shortMoney(budget.liquid)} liquid \u2212 ${shortMoney(budget.reserve)} reserve${data.spendable ? "" : " \u00b7 sell first to free gold"}`, "\u25c9"),
+    metric("Equity", money(budget.equity), "Liquid gold + holdings at market after the 5% cut; sizes risk per trade", "\u25c8"),
+    metric("Buy signals", number(counts.buy || 0), `${shortMoney(allocated)} allocated \u00b7 ${number(counts.watch || 0)} on watch`, "\u2197"),
+    metric("Warming up", number(counts.warming || 0), `Items with under ${data.settings.minScans} realm scans of history`, "\u231b"));
+  const filter = state.signalFilter || "buy";
+  for (const name of ["buy", "watch", "all"]) $(`signal-${name}`).classList.toggle("active", name === filter);
+  const rows = data.signals.filter(signal => filter === "all" || signal.status === filter);
+  $("trading-meta").textContent = `${number(rows.length)} of ${number(data.signals.length)} tracked items${data.scannedAt ? ` \u00b7 realm scan ${dateTime(data.scannedAt)}` : ""}`;
+  if (!rows.length) {
+    $("trading-table").replaceChildren(empty(filter === "buy" ? "No buy signals" : "Nothing on watch",
+      filter === "buy" ? "No tracked item is in a confirmed dip right now. Check Watch, or come back after the next scan." : "No tracked item is far enough under fair value."));
+  } else {
+    const table = createTable(["Item", "Status", "Price now", "Fair value", "Buy \u2264", "Qty", "Exp. profit", "ROI", "24h", "48h trend", "RSI", "Why"],
+      { name: "trading", keys: ["name", "status", "price", "fair", "limit", "qty", "profit", "roi", "d24", "d48", "rsi", null], onSort: renderTrading });
+    const rank = { buy: 5, watch: 4, neutral: 3, warming: 2, unlisted: 1, illiquid: 0 };
+    sortRows(rows, state.sorts.trading, {
+      name: signal => signal.name || `Item #${signal.itemId}`, status: signal => rank[signal.status], price: signal => signal.indicators.price,
+      fair: signal => signal.indicators.fair, limit: signal => signal.limitPrice, qty: signal => signal.quantity || null,
+      profit: signal => signal.expectedProfit, roi: signal => signal.expectedRoi, d24: signal => signal.indicators.change24h,
+      d48: signal => signal.indicators.change48h, rsi: signal => signal.indicators.rsi
+    });
+    for (const signal of rows) {
+      const row = node("tr");
+      const name = node("td");
+      name.append(marketItemCell({ itemId: signal.itemId, name: signal.name, realmMarketValue: signal.indicators.fair }));
+      const ind = signal.indicators;
+      const trend = trendCell({ trend: signal.sparkline, trendChange: ind.change48h, trendStart: null });
+      trend.title = trend.title.replace(/ since .*$/, " (48h, min buyout)");
+      const status = node("td");
+      status.append(node("span", `signal-badge ${signal.status}`, statusLabels[signal.status]));
+      row.append(name, status, amountCell(ind.price), amountCell(ind.fair), amountCell(signal.limitPrice),
+        node("td", "numeric quantity", signal.quantity ? number(signal.quantity) : "\u2014"), amountCell(signal.expectedProfit),
+        node("td", "numeric", percent(signal.expectedRoi)), node("td", "numeric", percent(ind.change24h, 1)), trend,
+        node("td", "numeric", ind.rsi === null ? "\u2014" : String(Math.round(ind.rsi))), node("td", "signal-why", signal.reasons.join(" \u00b7 ")));
+      table.tBodies[0].append(row);
+    }
+    $("trading-table").replaceChildren(table);
+  }
+
+  $("log-count").textContent = `${number(data.log.length)} change${data.log.length === 1 ? "" : "s"}`;
+  if (!data.log.length) {
+    $("trading-log").replaceChildren(empty("Quiet market", "No buy or watch signals started or ended in the last 48 hours."));
     return;
   }
-  const rows = [...data.deals];
-  const table = createTable(["Item", "Buy", "Sell estimate", "Deposit risk", "Profit", "ROI", "7d trend", "Sold/day", "Sale rate", "Confidence"],
-    { name: "deals", keys: ["name", "buy", "sell", "risk", "profit", "roi", "trend", "sold", "rate", "confidence"], onSort: renderDeals });
-  const rank = { high: 3, medium: 2, low: 1 };
-  sortRows(rows, state.sorts.deals, {
-    name: deal => deal.name || `Item #${deal.itemId}`, buy: deal => deal.buy, sell: deal => deal.sell, risk: deal => deal.depositRisk,
-    profit: deal => deal.profit, roi: deal => deal.roi, trend: deal => deal.trendChange, sold: deal => deal.soldPerDay,
-    rate: deal => deal.saleRate, confidence: deal => rank[deal.confidence]
-  });
-  for (const deal of rows) {
+  const log = createTable(["When", "Item", "Signal", "Price", "Fair value"]);
+  for (const event of data.log) {
     const row = node("tr");
-    const name = node("td");
-    name.append(marketItemCell({ itemId: deal.itemId, name: deal.name, realmMarketValue: deal.realmMarket, regionMarketValue: deal.sell }));
-    if (deal.warnings.length) {
-      const flag = node("span", "deal-warning", "\u26a0");
-      flag.title = deal.warnings.join("\n");
-      flag.setAttribute("aria-label", deal.warnings.join(". "));
-      (name.querySelector(".item-name") || name).append(flag);
-    }
-    const sell = amountCell(deal.sell);
-    sell.title = [["Realm market", deal.realmMarket], ["Realm recent", deal.realmRecent], ["EU avg sale", deal.regionAvgSale]]
-      .map(([label, copper]) => `${label}: ${copper ? shortMoney(copper) : "\u2014"}`).join("\n") + `\nAfter 5% cut: ${shortMoney(deal.netSale)}`;
-    const risk = amountCell(deal.deposit === null ? null : deal.depositRisk);
-    risk.title = deal.deposit === null ? "Vendor price unknown" : `8h deposit ${shortMoney(deal.deposit)} \u00d7 ${(1 / deal.saleRate - 1).toFixed(1)} expected failed posts`;
-    const profit = node("td", "numeric");
-    profit.append(money(deal.profit, true));
-    const roi = node("td", "numeric deal-roi", `${Math.round(deal.roi * 100)}%`);
-    const trend = trendCell({ trend: deal.trend, trendChange: deal.trendChange, trendStart: null });
-    trend.title = trend.title.replace(/ since .*$/, "");
-    row.append(name, amountCell(deal.buy), sell, risk, profit, roi, trend, ...salesCells(deal),
-      node("td", `numeric confidence ${deal.confidence}`, deal.confidence));
-    table.tBodies[0].append(row);
+    const item = node("td");
+    item.append(marketItemCell({ itemId: event.itemId, name: event.name, realmMarketValue: event.fair }));
+    const change = node("td");
+    change.append(node("span", `signal-badge ${event.from}`, statusLabels[event.from]), " \u2192 ", node("span", `signal-badge ${event.to}`, statusLabels[event.to]));
+    row.append(node("td", "date-cell", dateTime(event.at)), item, change, amountCell(event.price), amountCell(event.fair));
+    log.tBodies[0].append(row);
   }
-  $("deal-table").replaceChildren(table);
+  $("trading-log").replaceChildren(log);
 }
 
+// Exit rule for a held position: take profit, sell into a spike, stop loss, time stop, else hold.
+function exitSignal(position) {
+  const settings = state.trading?.settings;
+  const basis = position.basis;
+  if (!settings || !basis || basis.cost.estimatedUnits >= basis.cost.held) return null;
+  const cost = basis.value, net = position.advice?.netAfterCut ?? null;
+  const indicators = state.tradingSignals?.get(position.entityId)?.indicators;
+  const stop = indicators?.stopLoss ?? settings.stopLoss;
+  const days = basis.cost.heldSince ? (Date.now() - new Date(basis.cost.heldSince).getTime()) / 86400000 : null;
+  const levels = `Target ${shortMoney(Math.ceil(cost * (1 + settings.targetRoi)))} net \u00b7 stop ${shortMoney(Math.floor(cost * (1 - stop)))} net`;
+  if (net !== null && net >= cost * (1 + settings.targetRoi)) return ["take", "Take profit", `Net ${shortMoney(net)} is \u2265 ${Math.round(settings.targetRoi * 100)}% over cost. ${levels}`];
+  if (net !== null && indicators?.upper && indicators.price >= indicators.upper && net > cost) return ["spike", "Sell spike", `Price is above the upper band (${shortMoney(indicators.upper)}). ${levels}`];
+  if (net !== null && net <= cost * (1 - stop)) return ["stop", "Stop loss", `Net ${shortMoney(net)} is ${Math.round(stop * 100)}%+ under cost. ${levels}`];
+  if (days !== null && days >= settings.timeStopDays) return ["time", "Time stop", `Held ${Math.floor(days)} days without reaching target. Reprice at Post at or exit. ${levels}`];
+  return ["hold", "Hold", `${levels}${days !== null ? ` \u00b7 held ${Math.floor(days)}d of ${settings.timeStopDays}` : ""}`];
+}
 async function loadUntracked() {
   const version = ++state.untrackedVersion;
   $("untracked-prev").disabled = $("untracked-next").disabled = true;
@@ -1099,18 +1148,19 @@ function renderTracked() {
       : empty("No tracked items", "Add an item ID above, or use Track price history in an item breakdown."));
     return;
   }
-  const table = createTable(["Item", "Note", "Realm market", "7d trend", "Realm min buyout", "Region market", "Sold/day", "Sale rate"],
-    { name: "tracked", keys: ["name", "note", "realm", "trend", "min", "region", "sold", "rate"], onSort: renderTracked });
+  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "24h", "48h trend", "Region market", "Sold/day", "Sale rate"],
+    { name: "tracked", keys: ["name", "note", "realm", "min", "d24", "trend", "region", "sold", "rate"], onSort: renderTracked });
   rows.sort((a, b) => (a.name || "").localeCompare(b.name || "") || a.itemId - b.itemId);
   sortRows(rows, state.sorts.tracked, {
     name: entry => entry.name || `Item #${entry.itemId}`, note: entry => entry.note || null, realm: entry => entry.realmMarketValue,
-    trend: entry => entry.trendChange, min: entry => entry.realmMinBuyout, region: entry => entry.regionMarketValue, sold: entry => entry.soldPerDay, rate: entry => entry.saleRate
+    trend: entry => entry.trendChange, d24: entry => entry.change24h, min: entry => entry.realmMinBuyout, region: entry => entry.regionMarketValue, sold: entry => entry.soldPerDay, rate: entry => entry.saleRate
   });
   for (const entry of rows) {
     const row = node("tr");
     const name = node("td");
     name.append(marketItemCell(entry));
-    row.append(name, node("td", "lot-note", entry.note || ""), amountCell(entry.realmMarketValue), trendCell(entry), amountCell(entry.realmMinBuyout),
+    row.append(name, node("td", "lot-note", entry.note || ""), amountCell(entry.realmMarketValue), amountCell(entry.realmMinBuyout),
+      node("td", "numeric", percent(entry.change24h, 1)), trendCell(entry),
       amountCell(entry.regionMarketValue), ...salesCells(entry));
     table.tBodies[0].append(row);
   }
@@ -1384,6 +1434,7 @@ $("character").addEventListener("change", () => {
   state.page = 1;
   render();
   loadPulse();
+  loadTrading();
   if (state.tab === "trading") loadTrades();
 });
 $("search").addEventListener("input", renderInventory);
@@ -1415,10 +1466,14 @@ $("close-dialog").addEventListener("click", () => $("item-dialog").close());
 $("item-dialog").addEventListener("close", () => { $("detail-history").dataset.itemId = ""; });
 $("item-dialog").addEventListener("click", event => { if (event.target === $("item-dialog")) $("item-dialog").close(); });
 window.addEventListener("hashchange", route);
-let dealTimer;
-for (const id of ["deal-model", "deal-roi", "deal-profit", "deal-sold", "deal-rate"]) {
-  $(id).addEventListener(id === "deal-model" ? "change" : "input", () => { clearTimeout(dealTimer); dealTimer = setTimeout(loadDeals, 300); });
-}
+let reserveTimer;
+$("trading-reserve").value = localStorage.getItem("gilded.reserveGold") ?? "150";
+$("trading-reserve").addEventListener("input", () => {
+  localStorage.setItem("gilded.reserveGold", $("trading-reserve").value);
+  clearTimeout(reserveTimer);
+  reserveTimer = setTimeout(loadTrading, 300);
+});
+for (const name of ["buy", "watch", "all"]) $(`signal-${name}`).addEventListener("click", () => { state.signalFilter = name; renderTrading(); });
 route();
 refresh();
-if (state.tab !== "deals") loadDeals();
+

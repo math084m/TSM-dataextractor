@@ -145,22 +145,19 @@ app.MapPut("/api/soulbound", async (DashboardStore store, HttpContext context, C
     return Results.NoContent();
 });
 app.MapGet("/api/whitelist", (DashboardStore store, CancellationToken ct) => store.ReadWhitelistAsync(ct));
-app.MapGet("/api/deals", async (DashboardStore store, ItemVendorStore vendor, string? model, decimal? minRoi, long? minProfit,
-    decimal? minSold, decimal? minRate, CancellationToken ct) =>
+app.MapGet("/api/trading", async (DashboardStore store, long? liquid, long? equity, long? reserve, CancellationToken ct) =>
 {
-    var defaults = new DealSettings();
-    var sellModel = SellModel.Conservative;
-    if (model is not null && !Enum.TryParse(model, ignoreCase: true, out sellModel) || !Enum.IsDefined(sellModel)
-        || minRoi is < -1 or > 100 || minProfit is < 0 or > 100_000_000_000 || minSold is < 0 or > 1_000_000 || minRate is < 0 or > 1)
+    const long MaxGold = 100_000_000_000;
+    if (liquid is not (>= 0 and <= MaxGold) || equity is not (>= 0 and <= MaxGold) || reserve is not (>= 0 and <= MaxGold))
     {
-        return Results.BadRequest(new { error = "Invalid deal filter." });
+        return Results.BadRequest(new { error = "Invalid gold amounts." });
     }
 
-    var settings = new DealSettings(sellModel, minRoi ?? defaults.MinRoi, minProfit ?? defaults.MinProfit,
-        minSold ?? defaults.MinSoldPerDay, minRate ?? defaults.MinSaleRate);
-    var items = (await store.ReadWhitelistAsync(ct)).Items;
-    var deals = await DealFinder.FindAsync(items, id => vendor.ReadAsync(id, ct), settings);
-    return Results.Ok(new DealPage(settings, items.Max(item => item.ScannedAt), items.Count, deals));
+    var settings = new TradingSettings();
+    var budget = new TradingBudget(liquid.Value, Math.Max(equity.Value, liquid.Value), reserve.Value);
+    var (items, scannedAt) = await store.ReadTradingSeriesAsync(ct);
+    return Results.Ok(new TradingPage(settings, budget, budget.Spendable, scannedAt,
+        TradingEngine.Evaluate(items, settings, budget), TradingEngine.Replay(items, settings, budget)));
 });
 app.MapGet("/api/items/untracked", async (DashboardStore store, string? search, int? page, string? sort, string? dir, CancellationToken ct) =>
     search?.Length > 100 || page is < 1 or > 10000

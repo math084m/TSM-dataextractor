@@ -50,7 +50,8 @@ public class DashboardTests
 
         var lotId = await store.AddLotAsync(new NewCostLot("i:6373", 10, 350, new DateOnly(2026, 12, 1), "Bought before TSM"), ct);
         var withLot = await store.ReadAsync(ct);
-        Assert.Equal(new ItemCost("i:6373", 64, 0, 0m, 10, 3500m, 54), Assert.Single(withLot.Costs, c => c.ItemString == "i:6373"));
+        Assert.Equal(new ItemCost("i:6373", 64, 0, 0m, 10, 3500m, 54) { HeldSince = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc) },
+            Assert.Single(withLot.Costs, c => c.ItemString == "i:6373"));
         var lot = Assert.Single(withLot.Lots);
         Assert.Equal((lotId, 10, 350L, new DateOnly(2026, 12, 1), "Bought before TSM"), (lot.Id, lot.Quantity, lot.UnitPrice, lot.AcquiredOn, lot.Note));
         await using var otherRealm = new DashboardStore(priceConnection, ledgerConnection, game, "eu", realm + "-other");
@@ -188,7 +189,9 @@ public class DashboardTests
         Assert.True(await store.AddWhitelistItemAsync(trending, null, ct));
         var trend = Assert.Single((await store.ReadWhitelistAsync(ct)).Items, i => i.ItemId == trending);
         Assert.Equal([300L, 330L], trend.Trend);
-        Assert.Equal(0.1m, trend.TrendChange);
+        Assert.Equal(0.05m, trend.TrendChange);
+        var series = Assert.Single((await store.ReadTradingSeriesAsync(ct)).Items, s => s.ItemId == trending);
+        Assert.Equal([300L, 330L], series.Scans.Select(s => s.MinBuyout!.Value));
         Assert.True(await store.RemoveWhitelistItemAsync(trending, ct));
     }
 
