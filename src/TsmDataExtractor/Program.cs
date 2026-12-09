@@ -30,7 +30,7 @@ var usage = $$"""
 
     After importing, realm/commodity snapshots older than the retention period are rolled up into
     one row per item per day (auction_prices_daily) plus an hour-of-week price profile
-    (auction_price_profile) and deleted, to bound database size.
+    (auction_price_profile) and deleted, to bound database size. Older region snapshots are deleted.
 
     ledger imports TSM accounting CSVs archived by export_ledger.py ({tsmRealm}_{Kind}.csv, e.g. Normal_Buys.csv)
     into the private ledger database, separate from the (shareable) price database.
@@ -48,8 +48,10 @@ var usage = $$"""
                                        or the tsm_ledger database in the local docker-compose server.
       --retention-days <days>          Days of full snapshot detail to keep; 0 keeps everything.
                                        Defaults to $TSM_RETENTION_DAYS or {{DefaultRetentionDays}}.
-      --use-whitelist true|false       Only store items (prices and names) in item_whitelist.
-                                       Defaults to $TSM_USE_WHITELIST or false.
+      --use-whitelist true|false       Only store realm prices for items in item_whitelist (region data is
+                                       always stored in full). Overrides the import_settings.use_whitelist
+                                       switch in the price database (toggled from Gilded). Defaults to
+                                       $TSM_USE_WHITELIST, else that setting.
 
     Examples:
       tsm-extractor import
@@ -110,10 +112,13 @@ if (!string.IsNullOrWhiteSpace(retentionText) && (!int.TryParse(retentionText, o
 }
 
 var whitelistText = options.GetValueOrDefault("use-whitelist") ?? Environment.GetEnvironmentVariable("TSM_USE_WHITELIST");
-bool useWhitelist;
+bool? useWhitelist;
 switch (whitelistText?.Trim().ToLowerInvariant())
 {
-    case null or "" or "false" or "0" or "no":
+    case null or "":
+        useWhitelist = null;
+        break;
+    case "false" or "0" or "no":
         useWhitelist = false;
         break;
     case "true" or "1" or "yes":
@@ -311,5 +316,7 @@ async Task RollUpAsync()
     await using var database = NpgsqlDataSource.Create(connectionString);
     var cutoffDay = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-retentionDays);
     var rolledUp = await new PriceImporter(database).RollUpAsync(cutoffDay);
-    Console.WriteLine($"Rolled up {rolledUp} snapshot(s) from before {cutoffDay:yyyy-MM-dd} into daily prices.");
+    var pruned = await new PriceImporter(database).PruneRegionAsync(cutoffDay);
+    Console.WriteLine($"Rolled up {rolledUp} snapshot(s) from before {cutoffDay:yyyy-MM-dd} into daily prices; " +
+                      $"deleted {pruned} older region snapshot(s).");
 }

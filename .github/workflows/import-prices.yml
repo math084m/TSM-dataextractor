@@ -28,7 +28,8 @@ jobs:
         env:
           TSM_CONNECTION_STRING: ${{ secrets.TSM_CONNECTION_STRING }}
           TSM_RETENTION_DAYS: ${{ vars.TSM_RETENTION_DAYS || '30' }}
-          TSM_USE_WHITELIST: ${{ vars.TSM_USE_WHITELIST || 'false' }}
+          # Optional override; when unset the whitelist switch in the database (toggled from Gilded) applies.
+          TSM_USE_WHITELIST: ${{ vars.TSM_USE_WHITELIST }}
         run: |
           if [[ -z "$TSM_CONNECTION_STRING" ]]; then
             echo "::error::Repository secret TSM_CONNECTION_STRING is not set."

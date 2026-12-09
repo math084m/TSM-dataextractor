@@ -182,7 +182,8 @@ public class PriceImporterTests
         Assert.Equal((ImportOutcome.Imported, 2, 1, true), (result.Outcome, result.RowCount, result.StoredCount, result.WhitelistApplied));
         await using var prices = database.CreateCommand("""
             SELECT string_agg(p.entity_id::text, ','), max(s.row_count), bool_and(s.whitelist_applied),
-                   (SELECT count(*) FROM entities WHERE game_type = @game_type)
+                   (SELECT count(*) FROM entities WHERE game_type = @game_type),
+                   (SELECT count(*) FROM latest_auction_prices WHERE game_type = @game_type)
             FROM auction_prices p JOIN snapshots s ON s.id = p.snapshot_id
             JOIN data_sources ds ON ds.id = s.data_source_id
             WHERE ds.game_type = @game_type
@@ -190,7 +191,73 @@ public class PriceImporterTests
         prices.Parameters.AddWithValue("game_type", gameType);
         await using var reader = await prices.ExecuteReaderAsync(ct);
         Assert.True(await reader.ReadAsync(ct));
-        Assert.Equal((first.ToString(), 1, true, 1L), (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3)));
+        // History is whitelisted; names and the current scan keep every item.
+        Assert.Equal((first.ToString(), 1, true, 2L, 2L),
+            (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3), reader.GetInt64(4)));
+    }
+
+    [Fact]
+    public async Task Whitelist_switch_in_database_filters_realm_history_but_not_region_and_region_is_pruned()
+    {
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(ConnectionString), "TSM_TEST_CONNECTION_STRING is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        PriceImporter.Migrate(ConnectionString!);
+        await using var database = NpgsqlDataSource.Create(ConnectionString!);
+        var gameType = $"wl-{Guid.NewGuid():N}";
+        var listed = 900_000_000 + Random.Shared.Next(1_000_000) * 2;
+        var other = listed + 1;
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        await using (var add = database.CreateCommand("INSERT INTO item_whitelist (item_id) VALUES (@id) ON CONFLICT DO NOTHING"))
+        {
+            add.Parameters.AddWithValue("id", listed);
+            await add.ExecuteNonQueryAsync(ct);
+        }
+
+        PriceFile Region(DateOnly day) => Parse($"""
+            itemId,name,marketValue,historical,avgSalePrice,saleRate,soldPerDay,updatedAt
+            {listed},Kept,100,90,95,0.5,3,{day:yyyy-MM-dd}T03:00:00Z
+            {other},Other,200,190,195,0.5,3,{day:yyyy-MM-dd}T03:00:00Z
+            """);
+        var realm = Parse($"""
+            itemId,name,marketValue,minBuyout,recent,historical,updatedAt
+            {listed},Kept,100,90,95,80,{today:yyyy-MM-dd}T03:00:00Z
+            {other},Other,200,190,195,180,{today:yyyy-MM-dd}T03:00:00Z
+            """);
+
+        await SetUseWhitelistAsync(database, true, ct);
+        try
+        {
+            var importer = new PriceImporter(database);
+            var realmResult = await importer.ImportAsync(new DataSource(gameType, "us", "realm", PriceScope.Realm, EntityType.Item), realm, "test", ct);
+            var regionSource = new DataSource(gameType, "us", null, PriceScope.Region, EntityType.Item);
+            await importer.ImportAsync(regionSource, Region(today.AddDays(-40)), "test", ct);
+            var regionResult = await importer.ImportAsync(regionSource, Region(today), "test", ct);
+
+            Assert.Equal((1, true), (realmResult.StoredCount, realmResult.WhitelistApplied));
+            Assert.Equal((2, false), (regionResult.StoredCount, regionResult.WhitelistApplied));
+            Assert.True(await importer.PruneRegionAsync(today.AddDays(-30), ct) >= 1);
+        }
+        finally
+        {
+            await SetUseWhitelistAsync(database, false, ct);
+        }
+
+        await using var command = database.CreateCommand("""
+            SELECT (SELECT count(*) FROM snapshots s JOIN data_sources ds ON ds.id = s.data_source_id
+                    WHERE ds.game_type = @game_type AND ds.scope = 'region'),
+                   (SELECT count(*) FROM latest_region_prices WHERE game_type = @game_type)
+            """);
+        command.Parameters.AddWithValue("game_type", gameType);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        Assert.True(await reader.ReadAsync(ct));
+        Assert.Equal((1L, 2L), (reader.GetInt64(0), reader.GetInt64(1)));
+    }
+
+    private static async Task SetUseWhitelistAsync(NpgsqlDataSource database, bool enabled, CancellationToken ct)
+    {
+        await using var command = database.CreateCommand("UPDATE import_settings SET use_whitelist = @enabled");
+        command.Parameters.AddWithValue("enabled", enabled);
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<(int Samples, long Avg, long Min, long Max, long MinBuyout)> ReadDailyAsync(

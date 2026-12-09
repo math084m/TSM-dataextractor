@@ -32,7 +32,7 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 | --- | --- | --- | --- |
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
 | `TSM_RETENTION_DAYS` | variable | `30` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
-| `TSM_USE_WHITELIST` | variable | `false` | `true` = only store data for item ids in `item_whitelist`. |
+| `TSM_USE_WHITELIST` | variable | unset | Optional override of the whitelist switch (`true`/`false`). Unset = use the switch in Gilded (`import_settings`). |
 
 GitHub may delay scheduled runs at busy times, and disables schedules in public repositories after 60 days without repository activity.
 
@@ -49,16 +49,16 @@ and compute scales to zero when idle, which is fine for a job that runs every 2 
 3. Run the workflow once manually. Migrations create the schema automatically.
 
 Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. With the default 30-day retention, detail stays at about
-2.8M rows (~375 MB). Rolled-up daily rows add about 1 MB a day and the region file another ~1 MB a day (one snapshot
-per day, never rolled up); `auction_price_profile` stays below ~50 MB (at most 84 rows per item). Without a whitelist,
+2.8M rows (~375 MB). Rolled-up daily rows add about 1 MB a day and the region file ~1 MB a day (one snapshot
+per day, deleted after the retention period); `auction_price_profile` stays below ~50 MB (at most 84 rows per item). Without a whitelist,
 1 GB lasts roughly 9 months. Lower `TSM_RETENTION_DAYS` or enable the whitelist to stretch storage further; with a small whitelist,
 retention can safely be raised.
 
 ## Item whitelist
 
-The whitelist is maintained by hand in the `item_whitelist` table. It is used only when `TSM_USE_WHITELIST` is `true`
-(CLI: `--use-whitelist true`); the default imports every item. When on, nothing is stored for other items: no prices and
-no names. Look up ids by name before switching it on, or from names already imported:
+`item_whitelist` lists the items whose realm price **history** is kept. Filtering is switched on or off in Gilded
+(Tracked items page), which sets `import_settings.use_whitelist`; `TSM_USE_WHITELIST` / `--use-whitelist` override it.
+Items can be added or removed in Gilded too (Tracked items page, or *Track price history* in an item breakdown), or by SQL:
 
 ```sql
 SELECT entity_id, name FROM entities WHERE name ILIKE '%copper%';
@@ -66,10 +66,12 @@ INSERT INTO item_whitelist (item_id, note) VALUES (2770, 'Copper Ore');
 SELECT * FROM item_whitelist_named;
 ```
 
-Enabling the whitelist with an empty table fails the import instead of storing nothing. Turning it on does not delete
-prices or names stored earlier for other items. `snapshots.whitelist_applied` shows which snapshots were filtered, and
-`snapshots.row_count` is the number of rows stored.
-
+When filtering is on, the 2-hour realm snapshots (and so daily rollups and the hour-of-week profile) store only tracked
+items. Always stored for every item, whatever the switch: item names, the newest realm scan (`current_auction_prices`,
+which `latest_auction_prices` reads), and the daily region file. So current prices and deal finding still cover the whole
+AH, and region sales show which items are worth tracking. Turning filtering on with an empty whitelist fails the import.
+It doesn't delete earlier data. `snapshots.whitelist_applied` shows which snapshots were filtered, and `snapshots.row_count`
+is the number of rows stored.
 ## Schema
 
 | Table / view | Contents |
@@ -182,7 +184,7 @@ dotnet run --project src\TsmDashboard
 Open **http://localhost:5080**. It reads the same ignored `.env.local` as the extractor: `DATABASE_URL_UNPOOLED`
 (or `TSM_CONNECTION_STRING`) for prices and `TSM_LEDGER_CONNECTION_STRING` for the private ledger.
 The app binds only to loopback, serves its assets locally, and never sends database credentials to the browser.
-Apart from your own buy prices and soulbound flags, it only reads data. It doesn't run migrations (the `ledger` import does) or change the
+Apart from your own buy prices, soulbound flags and the tracked-items whitelist (in the price database), it only reads data. It doesn't run migrations (the `ledger` import does) or change the
 watcher. Writes require a same-origin request from the app itself. No Docker or frontend build is required.
 
 - **Overview:** liquid gold (carried gold, i.e. what you can spend without selling stock), estimated stock value, units,
@@ -203,11 +205,20 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   (TSM doesn't save your listing price, post time, or per-auction expiry), plus cache status per character.
 - **Trading ledger:** purchases, sales, expired/cancelled auctions, other income/expenses; character, event and date
   filters; paginated records and totals over the entire selected range. Cash flow is not realized profit.
+- **Tracked items:** the item whitelist with current realm/region prices and EU sales per day, the whitelist filtering
+  switch, and add/remove. See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
+  so they also apply to anyone else using it.
+
+Clicking an item opens its breakdown with a **price history** chart (7 days, 30 days or all): realm market value and
+lowest buyout per 2-hour scan (daily averages/lows once rolled up), the EU region average sale price, and your own buys and
+sales as dots, plus median/low/high and how the latest lowest buyout compares with the median. A second chart shows EU
+units sold per day. The breakdown also has *Track price history* to add or remove the item from the whitelist.
 
 Use **Refresh data** after the watcher imports a game save. There is no background polling to keep Neon awake.
 Inventory timestamps are SavedVariables file save times, not proof the bank/mail/AH was freshly scanned.
 The UI shows the last exported quantities, not a live game connection or bag-slot/equipment layout.
-Valuations use the latest positive realm market value per base item/species, before fees; missing prices are excluded
+Valuations use the latest positive realm market value per base item/species (the EU region market value when the realm scan
+has none, marked *EU region* in the item breakdown), before fees; missing prices are excluded
 and their unpriced units are shown. Unknown names remain visible as item IDs. Item details show market scan times.
 The **Market analysis** navigation is intentionally marked as coming later; no buy/sell signals are fabricated.
 

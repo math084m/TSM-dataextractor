@@ -130,8 +130,9 @@ async function request(path) {
 
 function route() {
   const tab = location.hash.slice(1);
-  state.tab = ["overview", "inventory", "auctions", "trading"].includes(tab) ? tab : "overview";
-  for (const name of ["overview", "inventory", "auctions", "trading"]) $(`${name}-page`).hidden = name !== state.tab;
+  const tabs = ["overview", "inventory", "auctions", "trading", "tracked"];
+  state.tab = tabs.includes(tab) ? tab : "overview";
+  for (const name of tabs) $(`${name}-page`).hidden = name !== state.tab;
   for (const link of document.querySelectorAll("[data-nav]")) {
     const active = link.dataset.nav === state.tab;
     link.classList.toggle("active", active);
@@ -142,7 +143,8 @@ function route() {
     overview: ["Overview", "KNOW WHAT YOU OWN", "Your empire, at a glance.", "Every character. Every vault. One clear picture."],
     inventory: ["Inventory", "OPEN YOUR VAULTS", "Every item. Every vault.", "Bags, bank, and mail, exactly where you left them."],
     auctions: ["Active actions", "ON THE AUCTION HOUSE", "What you have listed.", "Your auctions from TSM's last saved Auction House visit."],
-    trading: ["Trading ledger", "FOLLOW THE GOLD", "The story behind your gold.", "Purchases, sales, and the details that matter."]
+    trading: ["Trading ledger", "FOLLOW THE GOLD", "The story behind your gold.", "Purchases, sales, and the details that matter."],
+    tracked: ["Tracked items", "CHOOSE WHAT TO WATCH", "Your watchlist.", "Items whose 2-hour realm price history is kept."]
   }[state.tab];
   for (const [id, value] of [["breadcrumb", text[0]], ["eyebrow", text[1]], ["page-title", text[2]], ["page-description", text[3]]]) $(id).textContent = value;
   document.title = `Gilded | ${text[0]}`;
@@ -171,7 +173,7 @@ async function refresh() {
     $("price-warning").hidden = state.data.pricesAvailable;
     $("read-at").textContent = `Read from database ${dateTime(state.data.readAt)}`;
     render();
-    await loadPulse();
+    await Promise.all([loadPulse(), loadWhitelist()]);
     if (state.tab === "trading") await loadTrades();
   } catch (error) {
     $("error").textContent = `${error.message} Your last displayed data, if any, has not been refreshed.`;
@@ -433,7 +435,7 @@ function createTable(headers) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    row.append(node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty/.test(headers[index]) ? "numeric" : "", headers[index]));
+    row.append(node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate/.test(headers[index]) ? "numeric" : "", headers[index]));
   }
   head.append(row);
   table.append(head, node("tbody"));
@@ -484,6 +486,10 @@ function showItem(item) {
   const unit = node("span", "", "Market / unit: ");
   unit.append(money(unitValue(item)));
   const price = priceFor(item);
+  if (price?.priceSource === "region") {
+    unit.append(node("small", "dim", " EU region"));
+    unit.title = "Not in the latest realm scan; using the EU region market value.";
+  }
   const vendor = node("span", "", "Vendor: \u2026");
   $("detail-summary").replaceChildren(node("span", "", `${number(total.units)} units on selected characters`), unit, vendor);
   loadVendor(item, vendor);
@@ -496,9 +502,308 @@ function showItem(item) {
     table.tBodies[0].append(row);
   }
   $("detail-table").replaceChildren(rows.length ? table : empty("Not in current stock", "This transaction's item does not appear in the selected characters' saved inventory."));
+  renderTrack(item);
   renderSoulbound(item);
   renderCost(item);
   if (!$("item-dialog").open) $("item-dialog").showModal();
+  if ($("detail-history").dataset.itemId !== String(item.entityId) || $("detail-history").hidden) loadHistory(item);
+}
+
+const svgNode = (tag, attributes = {}) => {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+  return element;
+};
+const shortMoney = copper => copper >= 10000 ? `${Number((copper / 10000).toFixed(copper >= 1000000 ? 0 : copper >= 100000 ? 1 : 2))}g`
+  : copper >= 100 ? `${Math.round(copper / 100)}s` : `${Math.round(copper)}c`;
+const shortDate = time => new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const median = values => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+async function loadHistory(item) {
+  const section = $("detail-history");
+  section.dataset.itemId = String(item.entityId);
+  if (item.entityType !== "item" || !Number.isSafeInteger(item.entityId) || item.entityId <= 0) {
+    section.hidden = true;
+    section.replaceChildren();
+    return;
+  }
+  section.hidden = false;
+  section.replaceChildren(node("p", "muted", "Loading price history\u2026"));
+  try {
+    const data = await request(`/api/items/${item.entityId}/history`);
+    if (section.dataset.itemId !== String(item.entityId)) return;
+    state.history = data;
+    renderHistory();
+  } catch {
+    if (section.dataset.itemId === String(item.entityId)) section.replaceChildren(node("p", "muted", "Price history unavailable. Refresh to retry."));
+  }
+}
+
+function renderHistory() {
+  const data = state.history;
+  const section = $("detail-history");
+  const range = state.historyRange ?? 30;
+  const since = range ? Date.now() - range * 86400000 : 0;
+  const timed = list => list.map(point => ({ ...point, time: new Date(point.at).getTime() })).filter(point => point.time >= since)
+    .sort((a, b) => a.time - b.time);
+  const firstScan = data.scans.length ? new Date(data.scans[0].at).getTime() : Infinity;
+  const realm = timed([...data.days.filter(day => new Date(day.at).getTime() < firstScan), ...data.scans]);
+  const region = timed(data.region);
+  const trades = timed(data.trades);
+
+  const heading = node("div", "history-heading");
+  heading.append(node("h3", "", "Price history"));
+  const ranges = node("div", "segmented history-range");
+  for (const [label, days] of [["7 days", 7], ["30 days", 30], ["All", 0]]) {
+    const button = node("button", days === range ? "active" : "", label);
+    button.type = "button";
+    button.addEventListener("click", () => { state.historyRange = days; renderHistory(); });
+    ranges.append(button);
+  }
+  heading.append(ranges);
+  const children = [heading];
+  if (!data.pricesAvailable) children.push(node("p", "muted", "Price database unavailable; showing only your trades."));
+
+  const market = realm.filter(point => point.marketValue > 0);
+  const buyouts = realm.filter(point => point.minBuyout > 0);
+  if (market.length) {
+    const typical = median(market.map(point => point.marketValue));
+    const current = buyouts.at(-1);
+    const stats = node("div", "history-stats");
+    const stat = (label, value, extra) => {
+      const element = node("span", "", `${label} `);
+      element.append(value instanceof Node ? value : document.createTextNode(value));
+      if (extra) element.append(extra);
+      return element;
+    };
+    stats.append(stat("Median market", money(Math.round(typical))),
+      stat("Low", money(Math.min(...market.map(point => point.marketValue)))),
+      stat("High", money(Math.max(...market.map(point => point.marketValue)))));
+    if (current) {
+      const change = current.minBuyout / typical - 1;
+      stats.append(stat("Latest lowest buyout", money(current.minBuyout),
+        node("small", change < -0.1 ? "positive" : change > 0.1 ? "negative" : "dim", ` ${change >= 0 ? "+" : "\u2212"}${Math.abs(Math.round(change * 100))}% vs median`)));
+    }
+    children.push(stats);
+  }
+
+  const series = [
+    { label: "Realm market", className: "market", points: market.map(point => [point.time, point.marketValue]) },
+    { label: "Lowest buyout", className: "buyout", points: buyouts.map(point => [point.time, point.minBuyout]) },
+    { label: "EU avg sale", className: "region", points: region.filter(point => point.avgSalePrice > 0).map(point => [point.time, point.avgSalePrice]) }
+  ].filter(entry => entry.points.length);
+  const markers = trades.map(trade => ({ time: trade.time, value: trade.unitPrice, className: trade.kind,
+    label: `${trade.kind === "buy" ? "You bought" : "You sold"} ${number(trade.quantity)} @ ${shortMoney(trade.unitPrice)} \u00b7 ${dateTime(trade.time)}` }));
+  if (!series.length && !markers.length) {
+    children.push(empty("No price history yet", "Tracked items get a realm point every 2 hours; untracked items only keep the newest scan."));
+    section.replaceChildren(...children);
+    return;
+  }
+  children.push(timeChart({ series, markers, format: shortMoney, label: "Price history chart" }));
+  const legend = node("div", "history-legend");
+  for (const entry of series) legend.append(node("span", `legend-line ${entry.className}`, entry.label));
+  if (markers.some(marker => marker.className === "buy")) legend.append(node("span", "legend-dot buy", "Your buys"));
+  if (markers.some(marker => marker.className === "sale")) legend.append(node("span", "legend-dot sale", "Your sales"));
+  children.push(legend);
+
+  const sold = region.filter(point => point.soldPerDay !== null);
+  if (sold.length) {
+    children.push(node("h4", "history-subtitle", "EU region sold per day"));
+    children.push(timeChart({ bars: sold.map(point => [point.time, Number(point.soldPerDay)]), format: value => number(Math.round(value)),
+      height: 90, label: "Region units sold per day chart" }));
+  }
+  if (!data.scans.length && !data.days.length) children.push(node("p", "cost-help", "No realm history stored for this item. Track it to keep a 2-hour price history."));
+  section.replaceChildren(...children);
+}
+
+// Minimal SVG time chart: line series, point markers, or bars sharing one time axis, with a hover readout.
+function timeChart({ series = [], markers = [], bars = null, format, height = 180, label }) {
+  const width = 640, pad = { left: 52, right: 10, top: 10, bottom: 20 };
+  const points = [...series.flatMap(entry => entry.points), ...markers.map(marker => [marker.time, marker.value]), ...(bars || [])];
+  let [t0, t1] = [Math.min(...points.map(p => p[0])), Math.max(...points.map(p => p[0]))];
+  if (t0 === t1) { t0 -= 43200000; t1 += 43200000; }
+  let [v0, v1] = bars ? [0, Math.max(...bars.map(p => p[1]))] : [Math.min(...points.map(p => p[1])), Math.max(...points.map(p => p[1]))];
+  if (!bars) { const spread = (v1 - v0) || v1 * 0.2 || 1; v0 = Math.max(0, v0 - spread * 0.1); v1 += spread * 0.1; }
+  if (v1 === v0) v1 = v0 + 1;
+  const x = time => pad.left + (time - t0) / (t1 - t0) * (width - pad.left - pad.right);
+  const y = value => pad.top + (1 - (value - v0) / (v1 - v0)) * (height - pad.top - pad.bottom);
+  const svg = svgNode("svg", { viewBox: `0 0 ${width} ${height}`, class: "history-chart", role: "img", "aria-label": label });
+  for (let index = 0; index <= 3; index++) {
+    const value = v0 + (v1 - v0) * index / 3;
+    svg.append(svgNode("line", { x1: pad.left, x2: width - pad.right, y1: y(value), y2: y(value), class: "grid" }));
+    const text = svgNode("text", { x: pad.left - 6, y: y(value) + 3, class: "axis", "text-anchor": "end" });
+    text.textContent = format(value);
+    svg.append(text);
+  }
+  for (let index = 0; index <= 3; index++) {
+    const time = t0 + (t1 - t0) * index / 3;
+    const text = svgNode("text", { x: x(time), y: height - 5, class: "axis", "text-anchor": index === 0 ? "start" : index === 3 ? "end" : "middle" });
+    text.textContent = shortDate(time);
+    svg.append(text);
+  }
+  if (bars) {
+    const barWidth = Math.max(2, Math.min(14, (width - pad.left - pad.right) / Math.max(bars.length, 1) * 0.6));
+    for (const [time, value] of bars) {
+      const bar = svgNode("rect", { x: x(time) - barWidth / 2, y: y(value), width: barWidth, height: Math.max(0, y(0) - y(value)), class: "bar" });
+      bar.append(svgNode("title"));
+      bar.lastChild.textContent = `${shortDate(time)}: ${format(value)}`;
+      svg.append(bar);
+    }
+    return svg;
+  }
+  for (const entry of series) {
+    if (entry.points.length === 1) svg.append(svgNode("circle", { cx: x(entry.points[0][0]), cy: y(entry.points[0][1]), r: 3, class: `point ${entry.className}` }));
+    else svg.append(svgNode("path", { d: entry.points.map(([time, value], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(value).toFixed(1)}`).join(""), class: `series ${entry.className}` }));
+  }
+  for (const marker of markers) {
+    const dot = svgNode("circle", { cx: x(marker.time), cy: y(marker.value), r: 4, class: `marker ${marker.className}` });
+    dot.append(svgNode("title"));
+    dot.lastChild.textContent = marker.label;
+    svg.append(dot);
+  }
+  const cursor = svgNode("line", { y1: pad.top, y2: height - pad.bottom, class: "cursor", visibility: "hidden" });
+  svg.append(cursor);
+  const wrap = node("div", "history-chart-wrap");
+  const readout = node("div", "history-readout", "Hover the chart for values.");
+  const times = [...new Set(series.flatMap(entry => entry.points.map(p => p[0])))].sort((a, b) => a - b);
+  svg.addEventListener("mousemove", event => {
+    if (!times.length) return;
+    const box = svg.getBoundingClientRect();
+    const time = t0 + ((event.clientX - box.left) / box.width * width - pad.left) / (width - pad.left - pad.right) * (t1 - t0);
+    const nearest = times.reduce((best, candidate) => Math.abs(candidate - time) < Math.abs(best - time) ? candidate : best, times[0]);
+    cursor.setAttribute("x1", x(nearest));
+    cursor.setAttribute("x2", x(nearest));
+    cursor.setAttribute("visibility", "visible");
+    const parts = [node("strong", "", dateTime(nearest))];
+    for (const entry of series) {
+      const point = entry.points.reduce((best, candidate) => Math.abs(candidate[0] - nearest) < Math.abs(best[0] - nearest) ? candidate : best);
+      if (Math.abs(point[0] - nearest) > 36 * 3600000) continue;
+      const part = node("span", `readout ${entry.className}`, `${entry.label} `);
+      part.append(money(point[1]));
+      parts.push(part);
+    }
+    readout.replaceChildren(...parts);
+  });
+  svg.addEventListener("mouseleave", () => cursor.setAttribute("visibility", "hidden"));
+  wrap.append(svg, readout);
+  return wrap;
+}
+
+function isTracked(itemId) {
+  return state.whitelist ? state.whitelist.items.some(entry => entry.itemId === itemId) : null;
+}
+
+function renderTrack(item) {
+  const section = $("detail-track");
+  const tracked = isTracked(item.entityId);
+  if (item.entityType !== "item" || !Number.isSafeInteger(item.entityId) || item.entityId <= 0 || tracked === null) {
+    section.replaceChildren();
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  const label = node("label", "bound-toggle");
+  const toggle = node("input");
+  toggle.type = "checkbox";
+  toggle.checked = tracked;
+  const text = node("span");
+  text.append(node("strong", "", "\u2605 Track price history"), node("small", "", tracked
+    ? "On your whitelist: 2-hour realm price history is kept."
+    : state.whitelist.enabled ? "Not tracked: only the newest realm scan is kept." : "Not tracked. Filtering is off, so history is still kept for now."));
+  label.append(toggle, text);
+  const error = node("p", "lot-error");
+  error.setAttribute("role", "alert");
+  toggle.addEventListener("change", () => changeItem(item,
+    fetch(`/api/whitelist/items/${item.entityId}`, { method: toggle.checked ? "PUT" : "DELETE" }), error, section));
+  section.replaceChildren(label, error);
+}
+
+async function loadWhitelist() {
+  try {
+    state.whitelist = await request("/api/whitelist");
+    $("tracked-count").textContent = number(state.whitelist.items.length);
+  } catch {
+    state.whitelist = null;
+    $("tracked-count").textContent = "?";
+  }
+  renderTracked();
+}
+
+function renderTracked() {
+  const data = state.whitelist;
+  $("tracked-status").classList.toggle("on", !!data?.enabled);
+  if (!data) {
+    $("tracked-status").textContent = "Unavailable";
+    $("tracked-switch").replaceChildren(empty("Tracked items unavailable", "The price database could not be read. Refresh to retry."));
+    $("tracked-meta").textContent = "";
+    $("tracked-table").replaceChildren();
+    return;
+  }
+  $("tracked-status").textContent = data.enabled ? "Filtering on" : "Filtering off";
+  const label = node("label", "bound-toggle");
+  const toggle = node("input");
+  toggle.type = "checkbox";
+  toggle.checked = data.enabled;
+  const text = node("span");
+  text.append(node("strong", "", "Only keep realm price history for tracked items"),
+    node("small", "", `${number(data.items.length)} tracked \u00b7 last changed ${dateTime(data.updatedAt)}`));
+  label.append(toggle, text);
+  const error = node("p", "lot-error");
+  error.setAttribute("role", "alert");
+  toggle.addEventListener("change", () => changeWhitelist(fetch("/api/whitelist/settings", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: toggle.checked }) }), error, $("tracked-switch")));
+  $("tracked-switch").replaceChildren(label, error);
+
+  const query = $("tracked-search").value.trim().toLowerCase();
+  const rows = data.items.filter(entry => !query || `${entry.name || ""} ${entry.note || ""} ${entry.itemId}`.toLowerCase().includes(query));
+  $("tracked-meta").textContent = `${number(rows.length)} of ${number(data.items.length)} tracked items`;
+  if (!rows.length) {
+    $("tracked-table").replaceChildren(data.items.length ? empty("No matches", "Try another search.")
+      : empty("No tracked items", "Add an item ID above, or use Track price history in an item breakdown."));
+    return;
+  }
+  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate", ""]);
+  const amount = copper => { const cell = node("td", "numeric"); cell.append(money(copper)); return cell; };
+  for (const entry of rows) {
+    const row = node("tr");
+    const name = node("td");
+    name.append(itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name }));
+    const remove = node("button", "icon-button lot-delete", "\u00d7");
+    remove.type = "button";
+    remove.title = "Stop tracking";
+    remove.setAttribute("aria-label", `Stop tracking ${entry.name || entry.itemId}`);
+    remove.addEventListener("click", () => changeWhitelist(fetch(`/api/whitelist/items/${entry.itemId}`, { method: "DELETE" }), $("tracked-error"), $("tracked-table")));
+    const actions = node("td", "numeric");
+    actions.append(remove);
+    row.append(name, node("td", "lot-note", entry.note || ""), amount(entry.realmMarketValue), amount(entry.realmMinBuyout), amount(entry.regionMarketValue),
+      node("td", "numeric quantity", entry.soldPerDay === null ? "\u2014" : number(Math.round(entry.soldPerDay * 10) / 10)),
+      node("td", "numeric", entry.saleRate === null ? "\u2014" : `${Math.round(entry.saleRate * 100)}%`), actions);
+    table.tBodies[0].append(row);
+  }
+  $("tracked-table").replaceChildren(table);
+}
+
+async function changeWhitelist(pending, error, container) {
+  for (const control of container.querySelectorAll("button, input")) control.disabled = true;
+  try {
+    const response = await pending;
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(body?.error || "Could not save. Check database connectivity and retry.");
+    }
+    error.textContent = "";
+    await loadWhitelist();
+    return true;
+  } catch (failure) {
+    error.textContent = failure.message;
+    return false;
+  } finally {
+    for (const control of container.querySelectorAll("button, input")) control.disabled = false;
+  }
 }
 
 // Alliance/Horde AH deposit: share of vendor sell value per auction length (measured on WoW Forever, min 1c).
@@ -750,6 +1055,16 @@ $("character").addEventListener("change", () => {
   if (state.tab === "trading") loadTrades();
 });
 $("search").addEventListener("input", renderInventory);
+$("tracked-search").addEventListener("input", renderTracked);
+$("tracked-add").addEventListener("submit", async event => {
+  event.preventDefault();
+  const itemId = Number($("tracked-id").value);
+  if (!Number.isSafeInteger(itemId) || itemId < 1 || itemId > 2147483647) { $("tracked-error").textContent = "Enter a valid item ID."; return; }
+  const note = $("tracked-note").value.trim();
+  const saved = await changeWhitelist(fetch(`/api/whitelist/items/${itemId}`, { method: "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ note: note || null }) }), $("tracked-error"), $("tracked-add"));
+  if (saved) $("tracked-add").reset();
+});
 $("sort").addEventListener("change", renderInventory);
 $("items-mode").addEventListener("click", () => { state.mode = "items"; renderInventory(); });
 $("locations-mode").addEventListener("click", () => { state.mode = "locations"; renderInventory(); });
@@ -757,6 +1072,7 @@ for (const id of ["days", "kind"]) $(id).addEventListener("change", () => { stat
 $("prev").addEventListener("click", () => { state.page = Math.max(1, state.page - 1); loadTrades(); });
 $("next").addEventListener("click", () => { state.page++; loadTrades(); });
 $("close-dialog").addEventListener("click", () => $("item-dialog").close());
+$("item-dialog").addEventListener("close", () => { $("detail-history").dataset.itemId = ""; });
 $("item-dialog").addEventListener("click", event => { if (event.target === $("item-dialog")) $("item-dialog").close(); });
 window.addEventListener("hashchange", route);
 route();

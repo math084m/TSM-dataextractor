@@ -15,8 +15,11 @@ public enum ImportOutcome
 public sealed record ImportResult(
     ImportOutcome Outcome, DataSource Source, DateTimeOffset? UpdatedAt, int RowCount, int StoredCount, bool WhitelistApplied);
 
-/// <param name="useWhitelist">Only store item prices and names whose id is in item_whitelist.</param>
-public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist = false)
+/// <param name="useWhitelist">
+/// Only store realm/commodity item prices and names whose id is in item_whitelist. Null reads import_settings.
+/// Region data is never filtered.
+/// </param>
+public sealed class PriceImporter(NpgsqlDataSource database, bool? useWhitelist = null)
 {
     public static void Migrate(string connectionString)
     {
@@ -35,11 +38,12 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
         await using var connection = await database.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        var applyWhitelist = useWhitelist && source.EntityType == EntityType.Item;
+        var applyWhitelist = source.EntityType == EntityType.Item && source.Scope != PriceScope.Region
+            && (useWhitelist ?? await ReadUseWhitelistAsync(connection, cancellationToken));
         if (applyWhitelist && !await HasWhitelistedItemsAsync(connection, cancellationToken))
         {
             throw new InvalidOperationException(
-                "The whitelist is enabled but item_whitelist is empty; add item ids or disable TSM_USE_WHITELIST.");
+                "The whitelist is enabled but item_whitelist is empty; add item ids or turn whitelist filtering off in Gilded.");
         }
 
         var dataSourceId = await UpsertDataSourceAsync(connection, source, cancellationToken);
@@ -51,12 +55,6 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
         }
 
         await StageRowsAsync(connection, file.Rows, cancellationToken);
-        if (applyWhitelist)
-        {
-            await ExecuteAsync(connection, """
-                DELETE FROM staging s WHERE NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id = s.entity_id)
-                """, cancellationToken);
-        }
         await ExecuteAsync(connection, """
             INSERT INTO entities (game_type, entity_type, entity_id, name)
             SELECT @game_type, @entity_type, entity_id, name FROM staging
@@ -67,6 +65,17 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
             ("game_type", source.GameType),
             ("entity_type", ToDb(source.EntityType)));
 
+        if (file.Format == PriceFileFormat.Auction)
+        {
+            await ReplaceCurrentPricesAsync(connection, dataSourceId, updatedAt, cancellationToken);
+        }
+
+        if (applyWhitelist)
+        {
+            await ExecuteAsync(connection, """
+                DELETE FROM staging s WHERE NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id = s.entity_id)
+                """, cancellationToken);
+        }
 
         var insertPrices = file.Format == PriceFileFormat.Auction
             ? """
@@ -226,6 +235,48 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
 
     private static Task WriteNullableAsync(NpgsqlBinaryImporter writer, string? value, NpgsqlDbType type, CancellationToken cancellationToken) =>
         value is not null ? writer.WriteAsync(value, type, cancellationToken) : writer.WriteNullAsync(cancellationToken);
+
+    /// <summary>
+    /// Deletes region snapshots from UTC days before <paramref name="cutoffDay"/>, keeping each source's latest.
+    /// Region files are daily aggregates, so they are not rolled up. Returns the number deleted.
+    /// </summary>
+    public async Task<int> PruneRegionAsync(DateOnly cutoffDay, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await database.OpenConnectionAsync(cancellationToken);
+        return await ExecuteAsync(connection, """
+            DELETE FROM snapshots s USING data_sources ds
+            WHERE ds.id = s.data_source_id AND ds.scope = 'region' AND s.updated_at < @cutoff
+              AND s.id NOT IN (SELECT id FROM latest_snapshots)
+            """, cancellationToken, ("cutoff", cutoffDay.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)));
+    }
+
+    // Keeps the newest full scan per source; an older file imported late leaves it untouched.
+    private static async Task ReplaceCurrentPricesAsync(
+        NpgsqlConnection connection, int dataSourceId, DateTimeOffset updatedAt, CancellationToken cancellationToken)
+    {
+        await using (var newest = new NpgsqlCommand(
+            "SELECT max(updated_at) FROM current_auction_prices WHERE data_source_id = @data_source_id", connection))
+        {
+            newest.Parameters.AddWithValue("data_source_id", dataSourceId);
+            if (await newest.ExecuteScalarAsync(cancellationToken) is DateTime existing && existing >= updatedAt.UtcDateTime)
+            {
+                return;
+            }
+        }
+
+        await ExecuteAsync(connection, "DELETE FROM current_auction_prices WHERE data_source_id = @data_source_id",
+            cancellationToken, ("data_source_id", dataSourceId));
+        await ExecuteAsync(connection, """
+            INSERT INTO current_auction_prices (data_source_id, entity_id, market_value, min_buyout, recent, historical, updated_at)
+            SELECT @data_source_id, entity_id, market_value, min_buyout, recent, historical, @updated_at FROM staging
+            """, cancellationToken, ("data_source_id", dataSourceId), ("updated_at", updatedAt.UtcDateTime));
+    }
+
+    private static async Task<bool> ReadUseWhitelistAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT coalesce((SELECT use_whitelist FROM import_settings), false)", connection);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
 
     private static async Task<bool> HasWhitelistedItemsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {

@@ -75,6 +75,8 @@ app.MapGet("/api/icons/item/{itemId:int}", async (int itemId, ItemIconStore icon
 app.MapGet("/api/dashboard", (DashboardStore store, CancellationToken ct) => store.ReadAsync(ct));
 app.MapGet("/api/items/{itemId:int}/vendor", async (int itemId, ItemVendorStore vendor, CancellationToken ct) =>
     itemId <= 0 ? Results.BadRequest() : Results.Ok(new { itemId, vendorSell = await vendor.ReadAsync(itemId, ct) }));
+app.MapGet("/api/items/{itemId:int}/history", async (int itemId, DashboardStore store, CancellationToken ct) =>
+    itemId <= 0 ? Results.BadRequest() : Results.Ok(await store.ReadItemHistoryAsync(itemId, ct)));
 app.MapGet("/api/trades", async (DashboardStore store, int? days, string? character, string? kind, int? page, CancellationToken ct) =>
 {
     if (days is not (null or 0 or 7 or 30 or 90) || page is < 1 or > 10000
@@ -137,4 +139,51 @@ app.MapPut("/api/soulbound", async (DashboardStore store, HttpContext context, C
     await store.SetSoulboundAsync(itemString, item.BoundUnits, ct);
     return Results.NoContent();
 });
+app.MapGet("/api/whitelist", (DashboardStore store, CancellationToken ct) => store.ReadWhitelistAsync(ct));
+app.MapPut("/api/whitelist/settings", async (DashboardStore store, HttpContext context, CancellationToken ct) =>
+{
+    if (!context.Request.HasJsonContentType()) return Results.StatusCode(415);
+    WhitelistSetting? setting;
+    try
+    {
+        setting = await context.Request.ReadFromJsonAsync<WhitelistSetting>(ct);
+    }
+    catch (System.Text.Json.JsonException)
+    {
+        setting = null;
+    }
+
+    if (setting?.Enabled is not { } enabled) return Results.BadRequest(new { error = "Invalid whitelist setting." });
+    return await store.SetWhitelistEnabledAsync(enabled, ct)
+        ? Results.NoContent()
+        : Results.Conflict(new { error = "Track at least one item before turning filtering on." });
+});
+app.MapPut("/api/whitelist/items/{itemId:int}", async (int itemId, DashboardStore store, HttpContext context, CancellationToken ct) =>
+{
+    string? note = null;
+    if (context.Request.ContentLength is > 0)
+    {
+        if (!context.Request.HasJsonContentType()) return Results.StatusCode(415);
+        try
+        {
+            note = (await context.Request.ReadFromJsonAsync<WhitelistNote>(ct))?.Note?.Trim();
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return Results.BadRequest(new { error = "Invalid note." });
+        }
+    }
+
+    if (itemId <= 0 || note?.Length > 200) return Results.BadRequest(new { error = "Invalid item or note." });
+    return await store.AddWhitelistItemAsync(itemId, string.IsNullOrEmpty(note) ? null : note, ct)
+        ? Results.NoContent()
+        : Results.NotFound(new { error = "Unknown item id. Only items seen in TSM price data can be tracked." });
+});
+app.MapDelete("/api/whitelist/items/{itemId:int}", async (int itemId, DashboardStore store, CancellationToken ct) =>
+    await store.RemoveWhitelistItemAsync(itemId, ct)
+        ? Results.NoContent()
+        : Results.Conflict(new { error = "Not removed: item isn't tracked, or it's the last one while filtering is on." }));
 app.Run();
+
+internal sealed record WhitelistSetting(bool? Enabled);
+internal sealed record WhitelistNote(string? Note);

@@ -6,7 +6,17 @@ namespace TsmDashboard;
 public sealed record StockItem(string ItemString, string? EntityType, long? EntityId, int Quantity);
 public sealed record StockLocation(string Character, string Location, DateTime SavedAt, IReadOnlyList<StockItem> Items);
 public sealed record CharacterGold(string Character, long Copper, DateTime SavedAt);
-public sealed record ItemPrice(string EntityType, long EntityId, string? Name, long? MarketValue, long? MinBuyout, DateTime? UpdatedAt);
+public sealed record ItemPrice(string EntityType, long EntityId, string? Name, long? MarketValue, long? MinBuyout, DateTime? UpdatedAt,
+    string? PriceSource = null, bool Whitelisted = false);
+public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateTime AddedAt, long? RealmMarketValue, long? RealmMinBuyout,
+    long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate);
+public sealed record WhitelistData(bool Enabled, DateTime UpdatedAt, IReadOnlyList<WhitelistItem> Items);
+public sealed record PricePoint(DateTime At, long? MarketValue, long? MinBuyout);
+public sealed record RegionPoint(DateTime At, long? MarketValue, long? AvgSalePrice, decimal? SoldPerDay, decimal? SaleRate);
+public sealed record TradePoint(DateTime At, string Kind, long Quantity, long UnitPrice);
+/// <summary>Scans are 2-hour realm scans; Days are rolled-up daily averages with the day's lowest buyout (older than retention).</summary>
+public sealed record ItemHistory(int ItemId, IReadOnlyList<PricePoint> Scans, IReadOnlyList<PricePoint> Days,
+    IReadOnlyList<RegionPoint> Region, IReadOnlyList<TradePoint> Trades, bool PricesAvailable);
 public sealed record DashboardData(DateTime ReadAt, string Realm, IReadOnlyList<StockLocation> Locations, IReadOnlyList<CharacterGold> Gold,
     IReadOnlyList<ItemPrice> Prices, bool PricesAvailable, IReadOnlyList<string> Characters,
     IReadOnlyList<ItemCost> Costs, IReadOnlyList<CostLot> Lots, IReadOnlyList<SoulboundItem> Soulbound);
@@ -297,11 +307,18 @@ public sealed class DashboardStore : IAsyncDisposable
         try
         {
             await using var connection = await prices.OpenConnectionAsync(ct);
+            // Realm scan first; items missing from it fall back to the region-wide market value.
             await using var command = Scoped(connection, """
-                SELECT e.entity_type,e.entity_id::bigint,e.name,p.market_value,p.min_buyout,p.updated_at
+                SELECT e.entity_type,e.entity_id::bigint,e.name,
+                       coalesce(NULLIF(p.market_value,0),NULLIF(r.market_value,0)),p.min_buyout,
+                       CASE WHEN NULLIF(p.market_value,0) IS NOT NULL THEN p.updated_at ELSE r.updated_at END,
+                       CASE WHEN NULLIF(p.market_value,0) IS NOT NULL THEN 'realm' WHEN NULLIF(r.market_value,0) IS NOT NULL THEN 'region' END,
+                       e.entity_type='item' AND EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id=e.entity_id)
                 FROM entities e
                 LEFT JOIN latest_auction_prices p ON p.game_type=e.game_type AND p.entity_type=e.entity_type
                     AND p.entity_id=e.entity_id AND p.region=@region AND p.realm=@realm AND p.scope='realm'
+                LEFT JOIN latest_region_prices r ON r.game_type=e.game_type AND r.entity_type=e.entity_type
+                    AND r.entity_id=e.entity_id AND r.region=@region
                 WHERE e.game_type=@game AND e.entity_id=ANY(@ids)
                 """);
             command.Parameters.AddWithValue("ids", keys.Select(k => (int)k.Id).Distinct().ToArray());
@@ -310,7 +327,8 @@ public sealed class DashboardStore : IAsyncDisposable
             while (await reader.ReadAsync(ct))
             {
                 result.Add(new ItemPrice(reader.GetString(0), reader.GetInt64(1), NullableString(reader, 2),
-                    NullableLong(reader, 3), NullableLong(reader, 4), reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
+                    NullableLong(reader, 3), NullableLong(reader, 4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                    NullableString(reader, 6), reader.GetBoolean(7)));
             }
 
             return (result, true);
@@ -319,6 +337,172 @@ public sealed class DashboardStore : IAsyncDisposable
         {
             return ([], false);
         }
+    }
+
+    /// <summary>Price history for one item: realm scans and rolled-up days, region days, and your own buys and sales.</summary>
+    public async Task<ItemHistory> ReadItemHistoryAsync(int itemId, CancellationToken ct)
+    {
+        var trades = new List<TradePoint>();
+        await using (var connection = await ledger.OpenConnectionAsync(ct))
+        await using (var command = Scoped(connection, """
+            SELECT occurred_at, kind, quantity::bigint, price FROM ledger_item_events
+            WHERE game_type=@game AND region=@region AND realm=@realm AND entity_type='item' AND entity_id=@id
+              AND kind IN ('buy','sale') AND price IS NOT NULL AND quantity > 0
+            ORDER BY occurred_at
+            """))
+        {
+            command.Parameters.AddWithValue("id", itemId);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                trades.Add(new TradePoint(reader.GetDateTime(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3)));
+            }
+        }
+
+        var scans = new List<PricePoint>();
+        var days = new List<PricePoint>();
+        var regionPoints = new List<RegionPoint>();
+        try
+        {
+            await using var connection = await prices.OpenConnectionAsync(ct);
+            // Stored scans plus the always-complete current scan (the only realm point for untracked items).
+            await using (var command = Scoped(connection, """
+                SELECT s.updated_at, NULLIF(p.market_value,0), NULLIF(p.min_buyout,0)
+                FROM snapshots s
+                JOIN data_sources ds ON ds.id=s.data_source_id
+                JOIN auction_prices p ON p.snapshot_id=s.id AND p.entity_id=@id
+                WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
+                UNION
+                SELECT c.updated_at, NULLIF(c.market_value,0), NULLIF(c.min_buyout,0)
+                FROM current_auction_prices c
+                JOIN data_sources ds ON ds.id=c.data_source_id
+                WHERE c.entity_id=@id AND ds.game_type=@game AND ds.region=@region AND ds.realm=@realm
+                  AND ds.scope='realm' AND ds.entity_type='item'
+                ORDER BY 1
+                """))
+            {
+                command.Parameters.AddWithValue("id", itemId);
+                await using var reader = await command.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) scans.Add(new PricePoint(reader.GetDateTime(0), NullableLong(reader, 1), NullableLong(reader, 2)));
+            }
+
+            await using (var command = Scoped(connection, """
+                SELECT d.day, NULLIF(d.market_value_avg,0), d.min_buyout_min
+                FROM auction_prices_daily d
+                JOIN data_sources ds ON ds.id=d.data_source_id
+                WHERE d.entity_id=@id AND ds.game_type=@game AND ds.region=@region AND ds.realm=@realm
+                  AND ds.scope='realm' AND ds.entity_type='item'
+                ORDER BY d.day
+                """))
+            {
+                command.Parameters.AddWithValue("id", itemId);
+                await using var reader = await command.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    days.Add(new PricePoint(DateTime.SpecifyKind(reader.GetFieldValue<DateOnly>(0).ToDateTime(new TimeOnly(12, 0)), DateTimeKind.Utc),
+                        NullableLong(reader, 1), NullableLong(reader, 2)));
+                }
+            }
+
+            await using (var command = Scoped(connection, """
+                SELECT s.updated_at, NULLIF(r.market_value,0), NULLIF(r.avg_sale_price,0), r.sold_per_day, r.sale_rate
+                FROM snapshots s
+                JOIN data_sources ds ON ds.id=s.data_source_id
+                JOIN region_prices r ON r.snapshot_id=s.id AND r.entity_id=@id
+                WHERE ds.game_type=@game AND ds.region=@region AND ds.scope='region' AND ds.entity_type='item'
+                ORDER BY s.updated_at
+                """))
+            {
+                command.Parameters.AddWithValue("id", itemId);
+                await using var reader = await command.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    regionPoints.Add(new RegionPoint(reader.GetDateTime(0), NullableLong(reader, 1), NullableLong(reader, 2),
+                        reader.IsDBNull(3) ? null : reader.GetDecimal(3), reader.IsDBNull(4) ? null : reader.GetDecimal(4)));
+                }
+            }
+        }
+        catch (NpgsqlException) when (!ct.IsCancellationRequested)
+        {
+            return new ItemHistory(itemId, [], [], [], trades, false);
+        }
+
+        return new ItemHistory(itemId, scans, days, regionPoints, trades, true);
+    }
+
+    /// <summary>Whitelist switch and tracked items with their current realm and region prices.</summary>
+    public async Task<WhitelistData> ReadWhitelistAsync(CancellationToken ct)
+    {
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        bool enabled;
+        DateTime updatedAt;
+        await using (var command = new NpgsqlCommand("SELECT use_whitelist, updated_at FROM import_settings", connection))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("import_settings is empty.");
+            (enabled, updatedAt) = (reader.GetBoolean(0), reader.GetDateTime(1));
+        }
+
+        var items = new List<WhitelistItem>();
+        await using (var command = Scoped(connection, """
+            SELECT w.item_id, e.name, w.note, w.added_at, NULLIF(p.market_value,0), NULLIF(p.min_buyout,0),
+                   NULLIF(r.market_value,0), r.sold_per_day, r.sale_rate
+            FROM item_whitelist w
+            LEFT JOIN entities e ON e.game_type=@game AND e.entity_type='item' AND e.entity_id=w.item_id
+            LEFT JOIN latest_auction_prices p ON p.game_type=@game AND p.entity_type='item' AND p.entity_id=w.item_id
+                AND p.region=@region AND p.realm=@realm AND p.scope='realm'
+            LEFT JOIN latest_region_prices r ON r.game_type=@game AND r.entity_type='item' AND r.entity_id=w.item_id AND r.region=@region
+            ORDER BY e.name NULLS LAST, w.item_id
+            """))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            while (await reader.ReadAsync(ct))
+            {
+                items.Add(new WhitelistItem(reader.GetInt32(0), NullableString(reader, 1), NullableString(reader, 2), reader.GetDateTime(3),
+                    NullableLong(reader, 4), NullableLong(reader, 5), NullableLong(reader, 6),
+                    reader.IsDBNull(7) ? null : reader.GetDecimal(7), reader.IsDBNull(8) ? null : reader.GetDecimal(8)));
+            }
+        }
+
+        return new WhitelistData(enabled, updatedAt, items);
+    }
+
+    /// <summary>Turns realm whitelist filtering on or off. Turning it on with no tracked items is refused.</summary>
+    public async Task<bool> SetWhitelistEnabledAsync(bool enabled, CancellationToken ct)
+    {
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        await using var command = new NpgsqlCommand("""
+            UPDATE import_settings SET use_whitelist=@enabled, updated_at=now()
+            WHERE NOT @enabled OR EXISTS (SELECT 1 FROM item_whitelist)
+            """, connection);
+        command.Parameters.AddWithValue("enabled", enabled);
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    /// <summary>Tracks an item known to the price data. Returns false for unknown item ids.</summary>
+    public async Task<bool> AddWhitelistItemAsync(int itemId, string? note, CancellationToken ct)
+    {
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        await using var command = Scoped(connection, """
+            INSERT INTO item_whitelist (item_id, note)
+            SELECT @id, @note WHERE EXISTS (SELECT 1 FROM entities WHERE game_type=@game AND entity_type='item' AND entity_id=@id)
+            ON CONFLICT (item_id) DO UPDATE SET note = coalesce(EXCLUDED.note, item_whitelist.note)
+            """);
+        command.Parameters.AddWithValue("id", itemId);
+        command.Parameters.Add(new NpgsqlParameter("note", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)note ?? DBNull.Value });
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    /// <summary>Stops tracking an item. The last item can't be removed while filtering is on (imports would fail).</summary>
+    public async Task<bool> RemoveWhitelistItemAsync(int itemId, CancellationToken ct)
+    {
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM item_whitelist WHERE item_id=@id
+              AND (NOT coalesce((SELECT use_whitelist FROM import_settings), false) OR (SELECT count(*) FROM item_whitelist) > 1)
+            """, connection);
+        command.Parameters.AddWithValue("id", itemId);
+        return await command.ExecuteNonQueryAsync(ct) == 1;
     }
 
     private NpgsqlCommand Scoped(NpgsqlConnection connection, string sql)

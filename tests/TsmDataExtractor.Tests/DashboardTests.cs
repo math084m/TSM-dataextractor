@@ -111,6 +111,65 @@ public class DashboardTests
         Assert.Contains("Main", dashboard.Characters);
     }
 
+    [Fact]
+    public async Task Prices_fall_back_to_region_and_whitelist_can_be_managed()
+    {
+        var (priceConnection, ledgerConnection) = Connections();
+        var ct = TestContext.Current.CancellationToken;
+        var realm = $"dashboard-{Guid.NewGuid():N}";
+        var game = $"dashboard-{Guid.NewGuid():N}";
+        PriceImporter.Migrate(priceConnection);
+        LedgerImporter.Migrate(ledgerConnection);
+        await using var priceDb = NpgsqlDataSource.Create(priceConnection);
+        await using var ledgerDb = NpgsqlDataSource.Create(ledgerConnection);
+        var onRealm = 800_000_000 + Random.Shared.Next(1_000_000) * 2;
+        var regionOnly = onRealm + 1;
+        var importer = new PriceImporter(priceDb, useWhitelist: false);
+        await importer.ImportAsync(new DataSource(game, "eu", realm, PriceScope.Realm, EntityType.Item), PriceFileParser.Parse(new StringReader($"""
+            itemId,name,marketValue,minBuyout,recent,historical,updatedAt
+            {onRealm},Realm Item,400,390,400,380,2026-12-09T10:00:00Z
+            """)), "test", ct);
+        await importer.ImportAsync(new DataSource(game, "eu", null, PriceScope.Region, EntityType.Item), PriceFileParser.Parse(new StringReader($"""
+            itemId,name,marketValue,historical,avgSalePrice,saleRate,soldPerDay,updatedAt
+            {onRealm},Realm Item,999,999,999,0.5,2,2026-12-09T03:00:00Z
+            {regionOnly},Region Item,700,700,650,0.25,4.5,2026-12-09T03:00:00Z
+            """)), "test", ct);
+        await new LedgerImporter(ledgerDb).ImportInventoryAsync(new LedgerTarget(game, "eu", realm), DateTime.UtcNow,
+            [new("Alt", "bags", new Dictionary<string, int> { [$"i:{onRealm}"] = 1, [$"i:{regionOnly}"] = 1 })], ct);
+        await using var store = new DashboardStore(priceConnection, ledgerConnection, game, "eu", realm);
+
+        var prices = (await store.ReadAsync(ct)).Prices.ToDictionary(p => p.EntityId);
+        Assert.Equal((400L, "realm", false), (prices[onRealm].MarketValue, prices[onRealm].PriceSource, prices[onRealm].Whitelisted));
+        Assert.Equal((700L, "region"), (prices[regionOnly].MarketValue, prices[regionOnly].PriceSource));
+
+        await new LedgerImporter(ledgerDb).ImportAsync(new LedgerTarget(game, "eu", realm), new LedgerFile(LedgerKind.Buy, "Normal",
+            [new($"i:{onRealm}", EntityType.Item, onRealm, 1, 5, 350, "Seller", "Alt", DateTimeOffset.UtcNow, "Auction", 1)], []), ct);
+        var history = await store.ReadItemHistoryAsync(onRealm, ct);
+        Assert.True(history.PricesAvailable);
+        Assert.Equal((400L, 390L), (Assert.Single(history.Scans).MarketValue, history.Scans[0].MinBuyout));
+        Assert.Equal((999L, 2m), (Assert.Single(history.Region).AvgSalePrice, history.Region[0].SoldPerDay));
+        Assert.Equal(("buy", 5L, 350L), (Assert.Single(history.Trades).Kind, history.Trades[0].Quantity, history.Trades[0].UnitPrice));
+
+        Assert.False(await store.AddWhitelistItemAsync(regionOnly + 2_000_000, null, ct));
+        Assert.True(await store.AddWhitelistItemAsync(regionOnly, "test note", ct));
+        Assert.True((await store.ReadAsync(ct)).Prices.Single(p => p.EntityId == regionOnly).Whitelisted);
+        var tracked = Assert.Single((await store.ReadWhitelistAsync(ct)).Items, i => i.ItemId == regionOnly);
+        Assert.Equal(("Region Item", "test note", 700L, 4.5m, (long?)null), (tracked.Name, tracked.Note, tracked.RegionMarketValue, tracked.SoldPerDay, tracked.RealmMarketValue));
+
+        try
+        {
+            Assert.True(await store.SetWhitelistEnabledAsync(true, ct));
+            Assert.True((await store.ReadWhitelistAsync(ct)).Enabled);
+        }
+        finally
+        {
+            Assert.True(await store.SetWhitelistEnabledAsync(false, ct));
+        }
+
+        Assert.True(await store.RemoveWhitelistItemAsync(regionOnly, ct));
+        Assert.False(await store.RemoveWhitelistItemAsync(regionOnly, ct));
+    }
+
     private static (string Prices, string Ledger) Connections()
     {
         var prices = Environment.GetEnvironmentVariable("TSM_TEST_CONNECTION_STRING");
