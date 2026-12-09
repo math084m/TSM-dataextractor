@@ -7,7 +7,16 @@ public sealed record StockItem(string ItemString, string? EntityType, long? Enti
 public sealed record StockLocation(string Character, string Location, DateTime SavedAt, IReadOnlyList<StockItem> Items);
 public sealed record CharacterGold(string Character, long Copper, DateTime SavedAt);
 public sealed record ItemPrice(string EntityType, long EntityId, string? Name, long? MarketValue, long? MinBuyout, DateTime? UpdatedAt,
-    string? PriceSource = null, bool Whitelisted = false);
+    string? PriceSource = null, bool Whitelisted = false)
+{
+    public decimal? SoldPerDay { get; init; }
+    public decimal? SaleRate { get; init; }
+
+    /// <summary>Realm market value change over the last 7 days of stored scans (tracked items only).</summary>
+    public decimal? TrendChange { get; init; }
+
+    public SellAdvice? Advice { get; init; }
+}
 public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateTime AddedAt, long? RealmMarketValue, long? RealmMinBuyout,
     long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate)
 {
@@ -351,7 +360,18 @@ public sealed class DashboardStore : IAsyncDisposable
                        coalesce(NULLIF(p.market_value,0),NULLIF(r.market_value,0)),p.min_buyout,
                        CASE WHEN NULLIF(p.market_value,0) IS NOT NULL THEN p.updated_at ELSE r.updated_at END,
                        CASE WHEN NULLIF(p.market_value,0) IS NOT NULL THEN 'realm' WHEN NULLIF(r.market_value,0) IS NOT NULL THEN 'region' END,
-                       e.entity_type='item' AND EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id=e.entity_id)
+                       e.entity_type='item' AND EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id=e.entity_id),
+                       NULLIF(p.market_value,0), NULLIF(p.recent,0), NULLIF(r.avg_sale_price,0), r.sold_per_day, r.sale_rate,
+                       (SELECT round(last_value::numeric / first_value - 1, 4) FROM (
+                            SELECT (array_agg(ap.market_value ORDER BY s.updated_at))[1] AS first_value,
+                                   (array_agg(ap.market_value ORDER BY s.updated_at DESC))[1] AS last_value, count(*) AS scans
+                            FROM snapshots s
+                            JOIN data_sources ds ON ds.id=s.data_source_id
+                            JOIN auction_prices ap ON ap.snapshot_id=s.id AND ap.entity_id=e.entity_id
+                            WHERE e.entity_type='item' AND ds.game_type=@game AND ds.region=@region AND ds.realm=@realm
+                              AND ds.scope='realm' AND ds.entity_type='item'
+                              AND s.updated_at >= now() - interval '7 days' AND ap.market_value > 0) t
+                        WHERE scans >= 2)
                 FROM entities e
                 LEFT JOIN latest_auction_prices p ON p.game_type=e.game_type AND p.entity_type=e.entity_type
                     AND p.entity_id=e.entity_id AND p.region=@region AND p.realm=@realm AND p.scope='realm'
@@ -366,7 +386,13 @@ public sealed class DashboardStore : IAsyncDisposable
             {
                 result.Add(new ItemPrice(reader.GetString(0), reader.GetInt64(1), NullableString(reader, 2),
                     NullableLong(reader, 3), NullableLong(reader, 4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-                    NullableString(reader, 6), reader.GetBoolean(7)));
+                    NullableString(reader, 6), reader.GetBoolean(7))
+                {
+                    SoldPerDay = reader.IsDBNull(11) ? null : reader.GetDecimal(11),
+                    SaleRate = reader.IsDBNull(12) ? null : reader.GetDecimal(12),
+                    TrendChange = reader.IsDBNull(13) ? null : reader.GetDecimal(13),
+                    Advice = SellAdvisor.Advise(NullableLong(reader, 8), NullableLong(reader, 9), NullableLong(reader, 10), NullableLong(reader, 4))
+                });
             }
 
             return (result, true);

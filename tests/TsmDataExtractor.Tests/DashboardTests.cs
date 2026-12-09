@@ -144,6 +144,7 @@ public class DashboardTests
         var prices = (await store.ReadAsync(ct)).Prices.ToDictionary(p => p.EntityId);
         Assert.Equal((400L, "realm", false), (prices[onRealm].MarketValue, prices[onRealm].PriceSource, prices[onRealm].Whitelisted));
         Assert.Equal((700L, "region"), (prices[regionOnly].MarketValue, prices[regionOnly].PriceSource));
+        Assert.Equal(("post", 389L, 2m), (prices[onRealm].Advice!.Action, prices[onRealm].Advice!.PostAt, prices[onRealm].SoldPerDay));
 
         await new LedgerImporter(ledgerDb).ImportAsync(new LedgerTarget(game, "eu", realm), new LedgerFile(LedgerKind.Buy, "Normal",
             [new($"i:{onRealm}", EntityType.Item, onRealm, 1, 5, 350, "Seller", "Alt", DateTimeOffset.UtcNow, "Auction", 1)], []), ct);

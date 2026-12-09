@@ -7,7 +7,7 @@ const symbols = { bags: "\u25a7", bank: "\u25c8", mail: "\u2709", auctions: "\u2
 const kinds = { buy: "Purchase", sale: "Sale", expired: "Expired", cancelled: "Cancelled", income: "Income", expense: "Expense" };
 const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0,
   sorts: { inventory: { key: "value", dir: "desc" }, auctions: { key: "value", dir: "desc" }, tracked: { key: "name", dir: "asc" },
-    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" }, deals: { key: "profit", dir: "desc" } } };
+    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" }, deals: { key: "profit", dir: "desc" }, risk: { key: "value", dir: "desc" } } };
 // Columns that sort A-Z first; every other column starts highest/newest first.
 const ascendingFirst = new Set(["name", "item", "character", "note", "kind"]);
 
@@ -147,7 +147,7 @@ async function request(path) {
 
 function route() {
   const tab = location.hash.slice(1);
-  const tabs = ["overview", "inventory", "auctions", "trading", "tracked", "deals"];
+  const tabs = ["overview", "inventory", "auctions", "risk", "trading", "tracked", "deals"];
   state.tab = tabs.includes(tab) ? tab : "overview";
   for (const name of tabs) $(`${name}-page`).hidden = name !== state.tab;
   for (const link of document.querySelectorAll("[data-nav]")) {
@@ -160,6 +160,7 @@ function route() {
     overview: ["Overview", "KNOW WHAT YOU OWN", "Your empire, at a glance.", "Every character. Every vault. One clear picture."],
     inventory: ["Inventory", "OPEN YOUR VAULTS", "Every item. Every vault.", "Bags, bank, and mail, exactly where you left them."],
     auctions: ["Active actions", "ON THE AUCTION HOUSE", "What you have listed.", "Your auctions from TSM's last saved Auction House visit."],
+    risk: ["Risk & selling", "KNOW YOUR EXPOSURE", "What could hurt, and what to post.", "Concentration, liquidity and price risk on what you hold, with a posting price per item."],
     trading: ["Trading ledger", "FOLLOW THE GOLD", "The story behind your gold.", "Purchases, sales, and the details that matter."],
     tracked: ["Tracked items", "CHOOSE WHAT TO WATCH", "Your watchlist.", "Items whose 2-hour realm price history is kept."],
     deals: ["Market analysis", "FIND THE FLIPS", "Buy low. Sell right.", "Tracked items listed below what they usually sell for."]
@@ -209,6 +210,7 @@ function render() {
   renderCharacters();
   renderInventory();
   renderAuctions();
+  renderRisk();
 }
 
 function goldFor(character) {
@@ -467,7 +469,7 @@ function createTable(headers, sort) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend|^Buy$|Sell estimate|Deposit risk|Profit|ROI|Confidence/i.test(headers[index]) ? "numeric" : "");
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend|^Buy$|Sell estimate|Deposit risk|Profit|ROI|Confidence|^Units$|^Share$|EU demand|Cheapest|Post at|Net \/|vs cost|^Value$/i.test(headers[index]) ? "numeric" : "");
     const key = sort?.keys[index];
     if (!key) {
       th.textContent = headers[index];
@@ -847,6 +849,112 @@ function trendCell(entry) {
 }
 const marketItemCell = entry => itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
   marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined });
+
+const riskLimits = { reserve: 0.25, concentration: 0.1, demand: 0.25, falling: -0.1 };
+
+// Sellable holdings per item string with exposure, liquidity, trend and the server's posting advice.
+function riskPositions() {
+  const byItem = new Map();
+  for (const row of stockRows()) {
+    if (!byItem.has(row.itemString)) byItem.set(row.itemString, { ...row, quantity: 0, listed: 0, sellable: 0 });
+    const position = byItem.get(row.itemString);
+    position.quantity += row.quantity;
+    if (row.location === "auctions") position.listed += row.quantity;
+    position.sellable += row.quantity * sellableShare(row, row.location);
+  }
+  const positions = [...byItem.values()].filter(position => position.sellable > 0);
+  for (const position of positions) {
+    const price = priceFor(position);
+    position.price = unitValue(position);
+    position.value = position.price === null ? null : Math.round(position.price * position.sellable);
+    position.advice = price?.advice ?? null;
+    position.soldPerDay = price?.soldPerDay ?? null;
+    position.trendChange = price?.trendChange ?? null;
+    position.demand = position.soldPerDay ? position.sellable / position.soldPerDay : null;
+    position.basis = unitCost(position);
+    position.margin = position.advice?.netAfterCut != null && position.basis ? position.advice.netAfterCut - position.basis.value : null;
+  }
+  const holdings = positions.reduce((sum, position) => sum + (position.value || 0), 0);
+  for (const position of positions) {
+    position.share = holdings && position.value !== null ? position.value / holdings : null;
+    position.flags = [];
+    if (position.share >= riskLimits.concentration) position.flags.push(["concentrated", "Concentrated", `${Math.round(position.share * 100)}% of your item value`]);
+    if (position.demand >= riskLimits.demand) position.flags.push(["slow", "Slow to sell", `You hold ${Math.round(position.demand * 100)}% of a full day of EU-wide sales`]);
+    if (position.soldPerDay === null && position.value) position.flags.push(["unknown", "No sales data", "No EU sales data: liquidity unknown"]);
+    if (position.trendChange !== null && position.trendChange <= riskLimits.falling) position.flags.push(["falling", "Falling", `Realm price ${Math.round(position.trendChange * 100)}% over 7 days`]);
+    if (position.margin !== null && position.margin < -0.01 * position.basis.value) position.flags.push(["loss", "Below cost", "Posting price after the 5% cut is more than 1% under your cost basis"]);
+    if (position.advice?.action === "hold") position.flags.push(["hold", "Undercut", position.advice.reason]);
+  }
+  return { positions, holdings };
+}
+
+function renderRisk() {
+  if (!state.data) return;
+  const { positions, holdings } = riskPositions();
+  const gold = liquidGold();
+  const worth = holdings + gold.copper;
+  const goldShare = worth ? gold.copper / worth : 0;
+  const atRisk = positions.filter(position => position.flags.some(([kind]) => kind !== "concentrated"));
+  const atRiskValue = atRisk.reduce((sum, position) => sum + (position.value || 0), 0);
+  const largest = positions.reduce((best, position) => (position.share ?? 0) > (best?.share ?? 0) ? position : best, null);
+  const postable = positions.filter(position => position.advice?.action === "post");
+  const postValue = postable.reduce((sum, position) => sum + position.advice.netAfterCut * Math.max(0, position.sellable - position.listed), 0);
+  $("risk-count").textContent = number(atRisk.length);
+  $("risk-metrics").replaceChildren(
+    metric("Liquid gold share", gold.known ? `${Math.round(goldShare * 100)}%` : "\u2014",
+      gold.known ? `${goldShare >= riskLimits.reserve ? "Above" : "Below"} the 25% reserve \u00b7 ${shortMoney(gold.copper)} gold vs ${shortMoney(holdings)} in items` : "No saved gold yet", "\u25c9"),
+    metric("Largest position", largest ? `${Math.round(largest.share * 100)}%` : "\u2014",
+      largest ? `${itemName(largest)} \u00b7 ${number(positions.filter(position => position.share >= riskLimits.concentration).length)} items over 10% of item value` : "No priced holdings", "\u25c8"),
+    metric("Value with risk flags", money(atRiskValue),
+      `${number(atRisk.length)} items slow, falling, undercut, below cost or without sales data`, "\u26a0"),
+    metric("If you post the rest", money(postValue), "Unlisted sellable units at Post at, after the 5% cut, if all sell", "\u2696"));
+  $("risk-meta").textContent = `${number(positions.length)} positions \u00b7 ${state.character || "all characters"}`;
+  if (!positions.length) { $("risk-table").replaceChildren(empty("Nothing to assess", "No sellable items for this character.")); return; }
+
+  const table = createTable(["Item", "Units", "Value", "Share", "7d trend", "EU demand held", "Cheapest listing", "Post at", "Net / unit", "vs cost", "Risks"],
+    { name: "risk", keys: ["name", "units", "value", "share", "trend", "demand", "cheapest", "post", "net", "margin", "risks"], onSort: renderRisk });
+  sortRows(positions, state.sorts.risk, {
+    name: itemName, units: position => position.sellable, value: position => position.value, share: position => position.share,
+    trend: position => position.trendChange, demand: position => position.demand, cheapest: position => position.advice?.competitor ?? null,
+    post: position => position.advice?.postAt ?? null, net: position => position.advice?.netAfterCut ?? null, margin: position => position.margin,
+    risks: position => position.flags.length || null
+  });
+  for (const position of positions) {
+    const row = node("tr");
+    const name = node("td");
+    name.append(itemCell(position));
+    const units = node("td", "numeric quantity", number(Math.round(position.sellable * 100) / 100));
+    units.title = `${number(position.quantity)} held${position.listed ? ` \u00b7 ${number(position.listed)} listed on the AH` : ""}${position.quantity > position.sellable ? ` \u00b7 ${number(Math.round((position.quantity - position.sellable) * 100) / 100)} soulbound` : ""}`;
+    const trend = node("td", "numeric trend-cell");
+    if (position.trendChange === null) trend.append(node("span", "trend-empty", "\u2014"));
+    else {
+      const change = position.trendChange, direction = change >= 0.03 ? "up" : change <= -0.03 ? "down" : "flat";
+      trend.append(node("span", `trend-badge ${direction}`, `${direction === "up" ? "\u25b2" : direction === "down" ? "\u25bc" : "\u25ac"} ${change > 0 ? "+" : ""}${(change * 100).toFixed(1)}%`));
+    }
+    const demand = node("td", `numeric${position.demand >= riskLimits.demand ? " risk-text" : ""}`,
+      position.demand === null ? "\u2014" : `${position.demand < 0.01 ? "<1" : Math.round(position.demand * 100)}%`);
+    if (position.soldPerDay) demand.title = `${number(Math.round(position.soldPerDay * 10) / 10)} sold per day across EU`;
+    const post = node("td", "numeric");
+    const advice = position.advice;
+    if (advice?.action === "post") post.append(money(advice.postAt));
+    else if (advice?.action === "hold") post.append(node("span", "hold-badge", "Hold"));
+    else post.append(money(null));
+    if (advice) post.title = `${advice.reason}${advice.fair ? `\nFair value ${shortMoney(advice.fair)} \u00b7 floor ${shortMoney(advice.floor)}` : ""}`;
+    const margin = node("td", "numeric");
+    margin.append(position.margin === null ? money(null) : money(Math.round(position.margin), true));
+    if (position.basis) margin.title = `Cost basis ${shortMoney(Math.round(position.basis.value))} per unit`;
+    const risks = node("td", "risk-flags");
+    for (const [kind, label, title] of position.flags) {
+      const flag = node("span", `risk-flag ${kind}`, label);
+      flag.title = title;
+      risks.append(flag);
+    }
+    row.append(name, units, amountCell(position.value), node("td", "numeric", position.share === null ? "\u2014" : `${(position.share * 100).toFixed(1)}%`),
+      trend, demand, amountCell(advice?.competitor ?? null), post, amountCell(advice?.netAfterCut ?? null), margin, risks);
+    table.tBodies[0].append(row);
+  }
+  $("risk-table").replaceChildren(table);
+}
 
 async function loadDeals() {
   const version = state.dealVersion = (state.dealVersion || 0) + 1;

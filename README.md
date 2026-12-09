@@ -212,6 +212,14 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   or region data, searchable and sorted by EU gold traded per day, to find items worth tracking. Stop tracking from the item
   breakdown (asks for confirmation). See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
   so they also apply to anyone else using it.
+- **Risk & selling:** exposure on everything you hold (sellable units incl. active auctions, filtered by character).
+  Metrics: liquid gold share vs the 25% reserve, largest position, value carrying risk flags, and what posting the rest
+  would bring after the 5% cut. Per item: value, share of item value, 7d trend, **EU demand held** (your units as a share
+  of one day of EU-wide sales), cheapest realm listing, **Post at**, net per unit and margin vs cost basis. Post at
+  undercuts the cheapest listing by 1c, kept between 80% and 2× fair value (middle of realm market, realm recent and EU
+  average sale); **Hold** when the cheapest listing is more than 20% under fair value. Flags: concentrated (≥10% of item
+  value), slow to sell (≥25% of a day of EU sales), falling (≤−10% in 7d), below cost (>1% under cost basis), undercut,
+  and no sales data.
 - **Market analysis:** flip finder over tracked items. Buy = realm min buyout (the single cheapest listing in TSM's latest
   scan; quantity unknown, so check the AH). Sell estimate = conservative (lowest of realm market, realm recent and EU average
   sale price), blend (middle of the three) or realm market value. Profit = sell − 5% AH cut − buy − expected 8h deposit loss
