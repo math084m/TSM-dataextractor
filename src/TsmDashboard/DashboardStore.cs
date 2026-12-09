@@ -9,7 +9,17 @@ public sealed record CharacterGold(string Character, long Copper, DateTime Saved
 public sealed record ItemPrice(string EntityType, long EntityId, string? Name, long? MarketValue, long? MinBuyout, DateTime? UpdatedAt,
     string? PriceSource = null, bool Whitelisted = false);
 public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateTime AddedAt, long? RealmMarketValue, long? RealmMinBuyout,
-    long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate);
+    long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate)
+{
+    /// <summary>Realm market value of each scan in the last 7 days, oldest first.</summary>
+    public IReadOnlyList<long> Trend { get; init; } = [];
+
+    /// <summary>Time of the first scan in <see cref="Trend"/>.</summary>
+    public DateTime? TrendStart { get; init; }
+
+    /// <summary>Change from the first to the last scan in <see cref="Trend"/>, e.g. 0.12 = +12%. Null with under two scans.</summary>
+    public decimal? TrendChange => Trend.Count >= 2 && Trend[0] > 0 ? Math.Round((decimal)Trend[^1] / Trend[0] - 1, 4) : null;
+}
 public sealed record WhitelistData(bool Enabled, DateTime UpdatedAt, IReadOnlyList<WhitelistItem> Items);
 public sealed record MarketItem(int ItemId, string? Name, long? RealmMarketValue, long? RealmMinBuyout, long? RegionMarketValue,
     decimal? SoldPerDay, decimal? SaleRate, long GoldPerDay);
@@ -530,6 +540,29 @@ public sealed class DashboardStore : IAsyncDisposable
             }
         }
 
+        var trends = new Dictionary<int, (DateTime Start, List<long> Values)>();
+        await using (var command = Scoped(connection, """
+            SELECT p.entity_id, s.updated_at, p.market_value
+            FROM snapshots s
+            JOIN data_sources ds ON ds.id=s.data_source_id
+            JOIN auction_prices p ON p.snapshot_id=s.id
+            WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
+              AND s.updated_at >= now() - interval '7 days' AND p.market_value > 0
+              AND p.entity_id IN (SELECT item_id FROM item_whitelist)
+            ORDER BY p.entity_id, s.updated_at
+            """))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            while (await reader.ReadAsync(ct))
+            {
+                var id = reader.GetInt32(0);
+                if (!trends.TryGetValue(id, out var trend)) trends[id] = trend = (reader.GetDateTime(1), []);
+                trend.Values.Add(reader.GetInt64(2));
+            }
+        }
+
+        items = items.Select(item => trends.TryGetValue(item.ItemId, out var trend)
+            ? item with { Trend = trend.Values, TrendStart = trend.Start } : item).ToList();
         return new WhitelistData(enabled, updatedAt, items);
     }
 

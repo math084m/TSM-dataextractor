@@ -206,7 +206,9 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
 - **Trading ledger:** purchases, sales, expired/cancelled auctions, other income/expenses; character, event and date
   filters; paginated records and totals over the entire selected range. Cash flow is not realized profit.
 - **Tracked items:** the whitelist filtering switch (turning it off asks for confirmation), the tracked items with current
-  realm/region prices and EU sales per day, and add by item ID. **Not tracked** lists every other item in the latest realm scan
+  realm/region prices and EU sales per day, and add by item ID. **7d trend** shows a sparkline of the realm market value per
+  scan over the last 7 days and the first-to-last change (green ▲ rising, red ▼ falling, grey ▬ within ±3%; hover for details).
+  **Not tracked** lists every other item in the latest realm scan
   or region data, searchable and sorted by EU gold traded per day, to find items worth tracking. Stop tracking from the item
   breakdown (asks for confirmation). See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
   so they also apply to anyone else using it.

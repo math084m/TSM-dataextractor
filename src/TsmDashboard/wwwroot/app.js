@@ -465,7 +465,7 @@ function createTable(headers, sort) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/i.test(headers[index]) ? "numeric" : "");
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend/i.test(headers[index]) ? "numeric" : "");
     const key = sort?.keys[index];
     if (!key) {
       th.textContent = headers[index];
@@ -820,6 +820,29 @@ const amountCell = copper => { const cell = node("td", "numeric"); cell.append(m
 const salesCells = entry => [
   node("td", "numeric quantity", entry.soldPerDay === null ? "\u2014" : number(Math.round(entry.soldPerDay * 10) / 10)),
   node("td", "numeric", entry.saleRate === null ? "\u2014" : `${Math.round(entry.saleRate * 100)}%`)];
+// Realm market value per scan over the last 7 days as a sparkline plus first-to-last change; within ±3% counts as flat.
+function trendCell(entry) {
+  const cell = node("td", "numeric trend-cell");
+  const values = entry.trend || [];
+  if (entry.trendChange === null || entry.trendChange === undefined) {
+    cell.append(node("span", "trend-empty", "\u2014"));
+    cell.title = "Needs at least two realm scans";
+    return cell;
+  }
+  const change = entry.trendChange;
+  const direction = change >= 0.03 ? "up" : change <= -0.03 ? "down" : "flat";
+  const width = 54, height = 18, low = Math.min(...values), high = Math.max(...values);
+  const points = values.map((value, index) => `${(index / (values.length - 1) * width).toFixed(1)},${
+    (high === low ? height / 2 : 2 + (1 - (value - low) / (high - low)) * (height - 4)).toFixed(1)}`).join(" ");
+  const svg = svgNode("svg", { viewBox: `0 0 ${width} ${height}`, width, height, class: "sparkline", "aria-hidden": "true" });
+  svg.append(svgNode("polyline", { points, fill: "none", "stroke-width": "1.5", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  const percent = `${change > 0 ? "+" : ""}${(change * 100).toFixed(Math.abs(change) < 0.1 ? 1 : 0)}%`;
+  const label = node("span", `trend-badge ${direction}`, `${direction === "up" ? "\u25b2" : direction === "down" ? "\u25bc" : "\u25ac"} ${percent}`);
+  cell.classList.add(direction);
+  cell.title = `Realm market ${shortMoney(values[0])} \u2192 ${shortMoney(values[values.length - 1])} since ${dateTime(entry.trendStart)} (${values.length} scans)`;
+  cell.append(svg, label);
+  return cell;
+}
 const marketItemCell = entry => itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
   marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined });
 
@@ -896,18 +919,18 @@ function renderTracked() {
       : empty("No tracked items", "Add an item ID above, or use Track price history in an item breakdown."));
     return;
   }
-  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate"],
-    { name: "tracked", keys: ["name", "note", "realm", "min", "region", "sold", "rate"], onSort: renderTracked });
+  const table = createTable(["Item", "Note", "Realm market", "7d trend", "Realm min buyout", "Region market", "Sold/day", "Sale rate"],
+    { name: "tracked", keys: ["name", "note", "realm", "trend", "min", "region", "sold", "rate"], onSort: renderTracked });
   rows.sort((a, b) => (a.name || "").localeCompare(b.name || "") || a.itemId - b.itemId);
   sortRows(rows, state.sorts.tracked, {
     name: entry => entry.name || `Item #${entry.itemId}`, note: entry => entry.note || null, realm: entry => entry.realmMarketValue,
-    min: entry => entry.realmMinBuyout, region: entry => entry.regionMarketValue, sold: entry => entry.soldPerDay, rate: entry => entry.saleRate
+    trend: entry => entry.trendChange, min: entry => entry.realmMinBuyout, region: entry => entry.regionMarketValue, sold: entry => entry.soldPerDay, rate: entry => entry.saleRate
   });
   for (const entry of rows) {
     const row = node("tr");
     const name = node("td");
     name.append(marketItemCell(entry));
-    row.append(name, node("td", "lot-note", entry.note || ""), amountCell(entry.realmMarketValue), amountCell(entry.realmMinBuyout),
+    row.append(name, node("td", "lot-note", entry.note || ""), amountCell(entry.realmMarketValue), trendCell(entry), amountCell(entry.realmMinBuyout),
       amountCell(entry.regionMarketValue), ...salesCells(entry));
     table.tBodies[0].append(row);
   }

@@ -175,6 +175,20 @@ public class DashboardTests
 
         Assert.True(await store.RemoveWhitelistItemAsync(regionOnly, ct));
         Assert.False(await store.RemoveWhitelistItemAsync(regionOnly, ct));
+
+        var trending = onRealm + 4;
+        foreach (var (value, at) in new[] { (300, DateTime.UtcNow.AddDays(-2)), (330, DateTime.UtcNow.AddMinutes(-5)) })
+        {
+            await importer.ImportAsync(new DataSource(game, "eu", realm, PriceScope.Realm, EntityType.Item), PriceFileParser.Parse(new StringReader($"""
+                itemId,name,marketValue,minBuyout,recent,historical,updatedAt
+                {trending},Trend Item,{value},{value},{value},{value},{at:yyyy-MM-ddTHH:mm:ssZ}
+                """)), "test", ct);
+        }
+        Assert.True(await store.AddWhitelistItemAsync(trending, null, ct));
+        var trend = Assert.Single((await store.ReadWhitelistAsync(ct)).Items, i => i.ItemId == trending);
+        Assert.Equal([300L, 330L], trend.Trend);
+        Assert.Equal(0.1m, trend.TrendChange);
+        Assert.True(await store.RemoveWhitelistItemAsync(trending, ct));
     }
 
     private static (string Prices, string Ledger) Connections()
