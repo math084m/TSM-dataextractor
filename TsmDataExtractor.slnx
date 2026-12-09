@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/TsmDashboard/TsmDashboard.csproj" />
     <Project Path="src/TsmDataExtractor/TsmDataExtractor.csproj" />
   </Folder>
   <Folder Name="/tests/">

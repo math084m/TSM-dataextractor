@@ -10,8 +10,10 @@ docker compose up -d --wait          # PostgreSQL 17 on localhost:5432 (db/user:
 dotnet run --project src/TsmDataExtractor -- import
 ```
 
-The tool targets the `forever` EU realm **normal-alliance**: `import` without arguments downloads
-`https://public-data.tradeskillmaster.com/forever/eu/realm/normal-alliance/items.csv`. TSM updates realm files a few times a day.
+The tool targets the `forever` EU realm **normal-alliance**: `import` without arguments downloads the realm prices
+`https://public-data.tradeskillmaster.com/forever/eu/realm/normal-alliance/items.csv` (updated about hourly) and the region sale
+statistics `https://public-data.tradeskillmaster.com/forever/eu/region/items.csv` (`avgSalePrice`, `saleRate`, `soldPerDay`; updated daily,
+so most runs skip it as already imported).
 
 `import` also accepts multiple local files and/or URLs. Game type, region and realm are read from paths shaped like the public URLs
 (`{game}/{region}/realm/{realm}/items.csv`, `{game}/{region}/commodities.csv`, `{game}/{region}/region/items.csv`);
@@ -30,7 +32,7 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 | --- | --- | --- | --- |
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
 | `TSM_RETENTION_DAYS` | variable | `14` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
-| `TSM_USE_WHITELIST` | variable | `false` | `true` = only store prices for item ids in `item_whitelist`. |
+| `TSM_USE_WHITELIST` | variable | `false` | `true` = only store data for item ids in `item_whitelist`. |
 
 GitHub may delay scheduled runs at busy times, and disables schedules in public repositories after 60 days without repository activity.
 
@@ -48,13 +50,15 @@ and compute scales to zero when idle, which is fine for a job that runs every 2 
 
 Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. With the default 14-day retention, detail stays at about
 1.3M rows (~180 MB). Rolled-up daily rows add about 1 MB a day (~375 MB a year), so 1 GB lasts roughly two years.
-Lower `TSM_RETENTION_DAYS` to stretch it further.
+The region file adds about 1 MB a day (one snapshot per day, never rolled up) and `auction_price_profile` stays below ~50 MB
+(at most 84 rows per item). Lower `TSM_RETENTION_DAYS` or enable the whitelist to stretch storage further; with a small whitelist,
+retention can safely be raised.
 
 ## Item whitelist
 
 The whitelist is maintained by hand in the `item_whitelist` table. It is used only when `TSM_USE_WHITELIST` is `true`
-(CLI: `--use-whitelist true`); the default imports every item. Item names (`entities`) are still stored for all items,
-so ids can be found by name:
+(CLI: `--use-whitelist true`); the default imports every item. When on, nothing is stored for other items: no prices and
+no names. Look up ids by name before switching it on, or from names already imported:
 
 ```sql
 SELECT entity_id, name FROM entities WHERE name ILIKE '%copper%';
@@ -63,7 +67,7 @@ SELECT * FROM item_whitelist_named;
 ```
 
 Enabling the whitelist with an empty table fails the import instead of storing nothing. Turning it on does not delete
-previously stored prices for other items. `snapshots.whitelist_applied` shows which snapshots were filtered, and
+prices or names stored earlier for other items. `snapshots.whitelist_applied` shows which snapshots were filtered, and
 `snapshots.row_count` is the number of rows stored.
 
 ## Schema
@@ -75,13 +79,15 @@ previously stored prices for other items. `snapshots.whitelist_applied` shows wh
 | `entities` | Item / pet species names per game type (trigram index for `ILIKE '%text%'` searches). |
 | `auction_prices` | Realm and commodity prices per snapshot: `market_value`, `min_buyout`, `recent`, `historical`. |
 | `auction_prices_daily` | Rolled-up days: `samples`, `market_value_avg/min/max`, `min_buyout_min` (ignores 0 = no listing), `recent_avg`, `historical_avg`. |
-| `item_whitelist` | Item ids to keep when `TSM_USE_WHITELIST` is on (`item_id`, `note`, `added_at`); `item_whitelist_named` adds names. |
+| `auction_price_profile` | Hour-of-week profile of rolled-up snapshots per item: 84 two-hour UTC buckets (`bucket` = (ISO weekday − 1) × 12 + hour / 2), `samples`, `listed`, and sums of `ln(min_buyout / market_value)`. |
+| `auction_price_profile_stats` | Profile over all history (rolled-up plus detail): `listed_share`, `buyout_to_market` (geometric mean), `log_ratio_stddev`. |
+| `item_whitelist` | Item ids to store (prices and names) when `TSM_USE_WHITELIST` is on (`item_id`, `note`, `added_at`); `item_whitelist_named` adds names. |
 | `region_prices` | Region prices: `market_value`, `historical`, `avg_sale_price`, `sale_rate`, `sold_per_day` (not rolled up). |
 | `latest_auction_prices`, `latest_region_prices` | Prices from the newest snapshot of each source, with names. |
 | `auction_prices_by_day` | One row per item per day across rolled-up and recent data, with names. |
 
 All prices are in copper (1 gold = 10,000 copper). After each import, snapshots from UTC days older than the retention period
-are aggregated into `auction_prices_daily` and deleted. `rollup` runs this step on its own.
+are aggregated into `auction_prices_daily` and `auction_price_profile` and deleted, so timing patterns survive retention. `rollup` runs this step on its own.
 
 Indexes cover the common queries; each runs in under 1 ms at 1.3M rows:
 
@@ -95,10 +101,140 @@ WHERE p.entity_id = 2770 ORDER BY s.updated_at;
 SELECT day, market_value_avg, market_value_min, market_value_max FROM auction_prices_by_day WHERE entity_id = 2770 ORDER BY day;
 ```
 
+## Personal ledger (private database)
+
+`ledger` imports your TSM accounting data (sales, buys, cancelled, expired, income, expense) into a **separate, private
+database**, so the price database can be shared without exposing your trades. Input is the raw archive written by the
+`export_ledger.py` watcher in `Documents\TSM_Ledger_Forever\_raw\` (`{tsmRealm}_{Kind}.csv`, exact copper and Unix times).
+
+```powershell
+dotnet run --project src/TsmDataExtractor -- ledger                      # default folder
+dotnet run --project src/TsmDataExtractor -- ledger D:\backup\TSM_Ledger  # other folder or files
+```
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `--ledger-connection` / `TSM_LEDGER_CONNECTION_STRING` | local `tsm_ledger` database | Private ledger database (own migrations in `LedgerMigrations`). |
+| `--connection` / `TSM_CONNECTION_STRING` | local `tsm` database | Price database the ledger reads prices from. |
+| `--game` / `--region` / `--realm` | `forever` / `eu` / `normal-alliance` | Price data source the ledger rows belong to. |
+
+Re-running is safe: rows already stored are skipped (identical rows are numbered by `occurrence`, so real duplicates are kept).
+The ledger database reads prices from the price database through `postgres_fdw`. Each run points the link at
+`--connection`, so the price database host must be reachable from the ledger database server. Use your own credentials
+for the link. The local docker-compose server creates `tsm_ledger` on first start; for an existing volume run
+`docker compose exec database createdb -U tsm tsm_ledger`.
+
+On Neon, create the ledger as a second database (`ledger`) in the price project and lock it down so shared roles cannot
+connect:
+
+```sql
+REVOKE ALL ON DATABASE ledger FROM PUBLIC;
+```
+
+Create the friend's role with SQL (`CREATE ROLE ... LOGIN`) and grant it only read access on the price database. Roles
+created in the Neon Console, CLI or API get `neon_superuser` (admin, reads all data) and must not be shared.
+
+For local runs, the CLI reads the nearest ignored `.env.local`: it uses Neon's `DATABASE_URL_UNPOOLED` for prices and
+`TSM_LEDGER_CONNECTION_STRING` for the private ledger database. Keep the ledger connection string local; do not add it
+to repository Actions secrets. The scheduled GitHub workflow only needs the shared price database's `TSM_CONNECTION_STRING`.
+
+| Ledger table / view | Contents |
+| --- | --- |
+| `ledger_item_events` | `sale`/`buy`/`cancelled`/`expired` rows: item, quantity, `price` (copper each), players, `occurred_at`, source. |
+| `ledger_money_events` | `income`/`expense` rows: `type`, `amount` (copper), players, `occurred_at`. |
+| `ledger_item_events_named` | Item events with names. |
+| `ledger_item_summary` | Per item: bought/sold quantity and copper, average buy/sale price, expired/cancelled, `net_quantity` (bought − sold, an estimate of holdings), current `market_value`/`min_buyout`. |
+| `prices.entities`, `prices.latest_auction_prices`, `prices.auction_prices_by_day` | Foreign tables reading the price database. |
+
+## Current inventory (private database)
+
+Pass `SavedVariables\TradeSkillMaster.lua` to `ledger` to import the last saved bags, bank, mail and auctions for the
+selected realm and faction (`normal-alliance` by default). The local watcher passes these files alongside its CSV
+archive. `inventory_locations` keeps only the latest cache per character and location; newer empty caches clear old
+stock, and re-importing an older file cannot roll counts back. `saved_at` is the file save time, not the last scan of
+each bank or mailbox. Log in and open the bank on each character, then `/reload` or log out to refresh its cache.
+Missing locations aren't treated as empty; guild and warband banks aren't included.
+
+The same file also provides each character's carried gold (TSM's `money` value, exact copper). `character_money` keeps
+only the latest balance per character, with the same newer-save-wins rule. It excludes unclaimed mail gold, gold in
+auction deposits, and guild/warband bank gold. Characters without a saved value are unknown, not zero.
+
+```powershell
+dotnet run --project src\TsmDataExtractor -- ledger "D:\path\to\SavedVariables\TradeSkillMaster.lua"
+```
+
+```sql
+-- Stock across characters and locations, with item variants kept separate
+SELECT item_string, sum(quantity) AS in_stock
+FROM current_inventory
+WHERE game_type = 'forever' AND region = 'eu' AND realm = 'normal-alliance'
+GROUP BY item_string;
+```
+
+## Gilded dashboard (localhost)
+
+The private inventory and trading UI is the foundation for future market analysis. Start it from the repository:
+
+```powershell
+dotnet run --project src\TsmDashboard
+```
+
+Open **http://localhost:5080**. It reads the same ignored `.env.local` as the extractor: `DATABASE_URL_UNPOOLED`
+(or `TSM_CONNECTION_STRING`) for prices and `TSM_LEDGER_CONNECTION_STRING` for the private ledger.
+The app binds only to loopback, serves its assets locally, and never sends database credentials to the browser.
+Apart from your own buy prices and soulbound flags, it only reads data. It doesn't run migrations (the `ledger` import does) or change the
+watcher. Writes require a same-origin request from the app itself. No Docker or frontend build is required.
+
+- **Overview:** liquid gold (carried gold, i.e. what you can spend without selling stock), estimated stock value, units,
+  characters, per-character wallets, and a 30-day trading pulse.
+- **Inventory:** bags, bank and mail. Search by name, ID, or exact TSM item string; filter by character/location; inspect each item's stock.
+  **Verify by location** shows the saved quantities per character and location, including empty caches.
+  Missing caches are explicitly unknown, not zero. Variants remain separate.
+  **Cost / unit** and **Unrealized** (market − cost × units shown) use an account-wide cost basis per exact item string.
+  Held units (all characters, including auctions) are matched to the newest purchases first, assuming older units sold
+  first: TSM-recorded buys first, then your own buy prices, and any remaining units at current market value
+  (flagged **est.**). Add or delete your own buy prices (quantity, unit price like `1g 50s` or `1.5`, optional date and
+  note) in the item dialog. They're stored in the private `cost_lots` table.
+  Mark items **Soulbound** in the item dialog (e.g. an equipped BoE) to exclude those units from market value, stock
+  value and unrealized results; set how many when you hold several. Stored account-wide per item string in
+  `soulbound_items`. Auction listings are never treated as bound. TSM doesn't say which copy is bound, so the bound
+  units are spread evenly across bags, bank and mail.
+- **Active actions:** your active auctions — listed quantities per item and character from TSM's last saved AH cache, valued at market value
+  (TSM doesn't save your listing price, post time, or per-auction expiry), plus cache status per character.
+- **Trading ledger:** purchases, sales, expired/cancelled auctions, other income/expenses; character, event and date
+  filters; paginated records and totals over the entire selected range. Cash flow is not realized profit.
+
+Use **Refresh data** after the watcher imports a game save. There is no background polling to keep Neon awake.
+Inventory timestamps are SavedVariables file save times, not proof the bank/mail/AH was freshly scanned.
+The UI shows the last exported quantities, not a live game connection or bag-slot/equipment layout.
+Valuations use the latest positive realm market value per base item/species, before fees; missing prices are excluded
+and their unpriced units are shown. Unknown names remain visible as item IDs. Item details show market scan times.
+The **Market analysis** navigation is intentionally marked as coming later; no buy/sell signals are fabricated.
+
+Item icons resolve base item IDs through Wowhead's Classic metadata service and image CDN. The local server fetches
+only public item IDs/icon names, never character names, quantities, transactions, or database credentials.
+Images are cached in `%LOCALAPPDATA%\Gilded\icons` and reused after restarts, so cached icons work offline.
+Downloads are lazy and shared across views, with a 15-minute retry delay for unavailable icons.
+Unknown/custom items and pet species retain a letter fallback; variant item strings share their base item's icon.
+Icons do not change TSM names, quantities, or valuations. No external scripts run in the browser.
+
+The item dialog also shows the **vendor sell price** (same Wowhead tooltip, cached in `%LOCALAPPDATA%\Gilded\vendor`) and the
+per-unit **auction deposit** lost if an auction expires or is cancelled. WoW Forever faction houses charge 5%, 20% or 60% of vendor
+value for 2h, 8h or 24h auctions (minimum 1 copper) and take a 5% cut on sale, as measured by wowfah.com; Blizzard hasn't
+published them. Forever-only items unknown to Wowhead show the vendor price as unknown.
+
+For a published build:
+
+```powershell
+dotnet publish src\TsmDashboard -c Release -o artifacts\gilded
+.\artifacts\gilded\TsmDashboard.exe --contentRoot "$PWD\artifacts\gilded"
+```
+
 ## Tests
 
 ```powershell
 dotnet test
 ```
 
-The database tests run only when `TSM_TEST_CONNECTION_STRING` points to a disposable PostgreSQL database.
+The database tests run only when `TSM_TEST_CONNECTION_STRING` points to a disposable PostgreSQL database. The ledger
+database test also needs `TSM_TEST_LEDGER_CONNECTION_STRING`, a second disposable database whose server can reach the first.

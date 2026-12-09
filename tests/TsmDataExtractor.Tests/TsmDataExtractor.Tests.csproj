@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\TsmDataExtractor\TsmDataExtractor.csproj" />
+    <ProjectReference Include="..\..\src\TsmDashboard\TsmDashboard.csproj" />
   </ItemGroup>
 
 </Project>
