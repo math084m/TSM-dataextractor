@@ -7,7 +7,7 @@ const symbols = { bags: "\u25a7", bank: "\u25c8", mail: "\u2709", auctions: "\u2
 const kinds = { buy: "Purchase", sale: "Sale", expired: "Expired", cancelled: "Cancelled", income: "Income", expense: "Expense" };
 const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0,
   sorts: { inventory: { key: "value", dir: "desc" }, auctions: { key: "value", dir: "desc" }, tracked: { key: "name", dir: "asc" },
-    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" } } };
+    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" }, deals: { key: "profit", dir: "desc" } } };
 // Columns that sort A-Z first; every other column starts highest/newest first.
 const ascendingFirst = new Set(["name", "item", "character", "note", "kind"]);
 
@@ -147,7 +147,7 @@ async function request(path) {
 
 function route() {
   const tab = location.hash.slice(1);
-  const tabs = ["overview", "inventory", "auctions", "trading", "tracked"];
+  const tabs = ["overview", "inventory", "auctions", "trading", "tracked", "deals"];
   state.tab = tabs.includes(tab) ? tab : "overview";
   for (const name of tabs) $(`${name}-page`).hidden = name !== state.tab;
   for (const link of document.querySelectorAll("[data-nav]")) {
@@ -161,11 +161,13 @@ function route() {
     inventory: ["Inventory", "OPEN YOUR VAULTS", "Every item. Every vault.", "Bags, bank, and mail, exactly where you left them."],
     auctions: ["Active actions", "ON THE AUCTION HOUSE", "What you have listed.", "Your auctions from TSM's last saved Auction House visit."],
     trading: ["Trading ledger", "FOLLOW THE GOLD", "The story behind your gold.", "Purchases, sales, and the details that matter."],
-    tracked: ["Tracked items", "CHOOSE WHAT TO WATCH", "Your watchlist.", "Items whose 2-hour realm price history is kept."]
+    tracked: ["Tracked items", "CHOOSE WHAT TO WATCH", "Your watchlist.", "Items whose 2-hour realm price history is kept."],
+    deals: ["Market analysis", "FIND THE FLIPS", "Buy low. Sell right.", "Tracked items listed below what they usually sell for."]
   }[state.tab];
   for (const [id, value] of [["breadcrumb", text[0]], ["eyebrow", text[1]], ["page-title", text[2]], ["page-description", text[3]]]) $(id).textContent = value;
   document.title = `Gilded | ${text[0]}`;
   if (state.data && state.tab === "trading") loadTrades();
+  if (state.tab === "deals") loadDeals();
 }
 
 async function refresh() {
@@ -465,7 +467,7 @@ function createTable(headers, sort) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend/i.test(headers[index]) ? "numeric" : "");
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day|trend|^Buy$|Sell estimate|Deposit risk|Profit|ROI|Confidence/i.test(headers[index]) ? "numeric" : "");
     const key = sort?.keys[index];
     if (!key) {
       th.textContent = headers[index];
@@ -845,6 +847,76 @@ function trendCell(entry) {
 }
 const marketItemCell = entry => itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
   marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined });
+
+async function loadDeals() {
+  const version = state.dealVersion = (state.dealVersion || 0) + 1;
+  const value = (id, scale, fallback) => {
+    const parsed = Number($(id).value);
+    return $(id).value.trim() !== "" && Number.isFinite(parsed) && parsed >= 0 ? parsed * scale : fallback;
+  };
+  const query = new URLSearchParams({ model: $("deal-model").value, minRoi: value("deal-roi", 0.01, 0.2),
+    minProfit: Math.round(value("deal-profit", 100, 100)), minSold: value("deal-sold", 1, 1), minRate: Math.min(1, value("deal-rate", 0.01, 0.1)) });
+  $("deal-meta").textContent = "Scanning tracked items\u2026";
+  $("deal-error").hidden = true;
+  try {
+    const data = await request(`/api/deals?${query}`);
+    if (version !== state.dealVersion) return;
+    state.deals = data;
+    $("deal-count").textContent = number(data.deals.length);
+    renderDeals();
+  } catch (error) {
+    if (version !== state.dealVersion) return;
+    $("deal-meta").textContent = "";
+    $("deal-error").textContent = error.message;
+    $("deal-error").hidden = false;
+    $("deal-table").replaceChildren();
+  }
+}
+
+function renderDeals() {
+  const data = state.deals;
+  if (!data) return;
+  const scanned = data.scannedAt ? ` \u00b7 realm scan ${dateTime(data.scannedAt)}` : "";
+  $("deal-meta").textContent = `${number(data.deals.length)} deal${data.deals.length === 1 ? "" : "s"} among ${number(data.scanned)} tracked items${scanned}`;
+  if (!data.deals.length) {
+    $("deal-table").replaceChildren(empty("No deals right now", "Nothing tracked is listed far enough below its usual price. Loosen the filters or check after the next scan."));
+    return;
+  }
+  const rows = [...data.deals];
+  const table = createTable(["Item", "Buy", "Sell estimate", "Deposit risk", "Profit", "ROI", "7d trend", "Sold/day", "Sale rate", "Confidence"],
+    { name: "deals", keys: ["name", "buy", "sell", "risk", "profit", "roi", "trend", "sold", "rate", "confidence"], onSort: renderDeals });
+  const rank = { high: 3, medium: 2, low: 1 };
+  sortRows(rows, state.sorts.deals, {
+    name: deal => deal.name || `Item #${deal.itemId}`, buy: deal => deal.buy, sell: deal => deal.sell, risk: deal => deal.depositRisk,
+    profit: deal => deal.profit, roi: deal => deal.roi, trend: deal => deal.trendChange, sold: deal => deal.soldPerDay,
+    rate: deal => deal.saleRate, confidence: deal => rank[deal.confidence]
+  });
+  for (const deal of rows) {
+    const row = node("tr");
+    const name = node("td");
+    name.append(marketItemCell({ itemId: deal.itemId, name: deal.name, realmMarketValue: deal.realmMarket, regionMarketValue: deal.sell }));
+    if (deal.warnings.length) {
+      const flag = node("span", "deal-warning", "\u26a0");
+      flag.title = deal.warnings.join("\n");
+      flag.setAttribute("aria-label", deal.warnings.join(". "));
+      (name.querySelector(".item-name") || name).append(flag);
+    }
+    const sell = amountCell(deal.sell);
+    sell.title = [["Realm market", deal.realmMarket], ["Realm recent", deal.realmRecent], ["EU avg sale", deal.regionAvgSale]]
+      .map(([label, copper]) => `${label}: ${copper ? shortMoney(copper) : "\u2014"}`).join("\n") + `\nAfter 5% cut: ${shortMoney(deal.netSale)}`;
+    const risk = amountCell(deal.deposit === null ? null : deal.depositRisk);
+    risk.title = deal.deposit === null ? "Vendor price unknown" : `8h deposit ${shortMoney(deal.deposit)} \u00d7 ${(1 / deal.saleRate - 1).toFixed(1)} expected failed posts`;
+    const profit = node("td", "numeric");
+    profit.append(money(deal.profit, true));
+    const roi = node("td", "numeric deal-roi", `${Math.round(deal.roi * 100)}%`);
+    const trend = trendCell({ trend: deal.trend, trendChange: deal.trendChange, trendStart: null });
+    trend.title = trend.title.replace(/ since .*$/, "");
+    row.append(name, amountCell(deal.buy), sell, risk, profit, roi, trend, ...salesCells(deal),
+      node("td", `numeric confidence ${deal.confidence}`, deal.confidence));
+    table.tBodies[0].append(row);
+  }
+  $("deal-table").replaceChildren(table);
+}
 
 async function loadUntracked() {
   const version = ++state.untrackedVersion;
@@ -1235,5 +1307,10 @@ $("close-dialog").addEventListener("click", () => $("item-dialog").close());
 $("item-dialog").addEventListener("close", () => { $("detail-history").dataset.itemId = ""; });
 $("item-dialog").addEventListener("click", event => { if (event.target === $("item-dialog")) $("item-dialog").close(); });
 window.addEventListener("hashchange", route);
+let dealTimer;
+for (const id of ["deal-model", "deal-roi", "deal-profit", "deal-sold", "deal-rate"]) {
+  $(id).addEventListener(id === "deal-model" ? "change" : "input", () => { clearTimeout(dealTimer); dealTimer = setTimeout(loadDeals, 300); });
+}
 route();
 refresh();
+if (state.tab !== "deals") loadDeals();

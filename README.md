@@ -212,6 +212,12 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   or region data, searchable and sorted by EU gold traded per day, to find items worth tracking. Stop tracking from the item
   breakdown (asks for confirmation). See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
   so they also apply to anyone else using it.
+- **Market analysis:** flip finder over tracked items. Buy = realm min buyout (the single cheapest listing in TSM's latest
+  scan; quantity unknown, so check the AH). Sell estimate = conservative (lowest of realm market, realm recent and EU average
+  sale price), blend (middle of the three) or realm market value. Profit = sell − 5% AH cut − buy − expected 8h deposit loss
+  (20% of vendor price × (1 / EU sale rate − 1) failed posts). Filters: min ROI (20%), min profit (1s), min EU sold/day (1)
+  and min sale rate (10%). Confidence reflects how many price sources exist and how much they agree; ⚠ flags falling
+  prices, EU-only estimates, unknown vendor price and thin markets.
 
 Clicking an item opens its breakdown with a **price history** chart (7 days, 30 days or all): realm market value and
 lowest buyout per 2-hour scan (daily averages/lows once rolled up), the EU region average sale price, and your own buys and

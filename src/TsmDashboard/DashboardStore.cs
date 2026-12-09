@@ -17,6 +17,15 @@ public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateT
     /// <summary>Time of the first scan in <see cref="Trend"/>.</summary>
     public DateTime? TrendStart { get; init; }
 
+    /// <summary>TSM realm "recent" value (shorter window than market value).</summary>
+    public long? RealmRecent { get; init; }
+
+    /// <summary>EU average price items actually sold for.</summary>
+    public long? RegionAvgSale { get; init; }
+
+    /// <summary>When the realm scan was taken.</summary>
+    public DateTime? ScannedAt { get; init; }
+
     /// <summary>Change from the first to the last scan in <see cref="Trend"/>, e.g. 0.12 = +12%. Null with under two scans.</summary>
     public decimal? TrendChange => Trend.Count >= 2 && Trend[0] > 0 ? Math.Round((decimal)Trend[^1] / Trend[0] - 1, 4) : null;
 }
@@ -522,7 +531,7 @@ public sealed class DashboardStore : IAsyncDisposable
         var items = new List<WhitelistItem>();
         await using (var command = Scoped(connection, """
             SELECT w.item_id, e.name, w.note, w.added_at, NULLIF(p.market_value,0), NULLIF(p.min_buyout,0),
-                   NULLIF(r.market_value,0), r.sold_per_day, r.sale_rate
+                   NULLIF(r.market_value,0), r.sold_per_day, r.sale_rate, NULLIF(p.recent,0), NULLIF(r.avg_sale_price,0), p.updated_at
             FROM item_whitelist w
             LEFT JOIN entities e ON e.game_type=@game AND e.entity_type='item' AND e.entity_id=w.item_id
             LEFT JOIN latest_auction_prices p ON p.game_type=@game AND p.entity_type='item' AND p.entity_id=w.item_id
@@ -536,7 +545,12 @@ public sealed class DashboardStore : IAsyncDisposable
             {
                 items.Add(new WhitelistItem(reader.GetInt32(0), NullableString(reader, 1), NullableString(reader, 2), reader.GetDateTime(3),
                     NullableLong(reader, 4), NullableLong(reader, 5), NullableLong(reader, 6),
-                    reader.IsDBNull(7) ? null : reader.GetDecimal(7), reader.IsDBNull(8) ? null : reader.GetDecimal(8)));
+                    reader.IsDBNull(7) ? null : reader.GetDecimal(7), reader.IsDBNull(8) ? null : reader.GetDecimal(8))
+                {
+                    RealmRecent = NullableLong(reader, 9),
+                    RegionAvgSale = NullableLong(reader, 10),
+                    ScannedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11)
+                });
             }
         }
 

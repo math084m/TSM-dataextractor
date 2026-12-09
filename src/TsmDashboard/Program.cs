@@ -20,6 +20,9 @@ builder.Services.AddSingleton(services => new ItemVendorStore(
     services.GetRequiredService<IHttpClientFactory>().CreateClient("item-icons"),
     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Gilded", "vendor")));
 
+builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.Converters.Add(
+    new System.Text.Json.Serialization.JsonStringEnumConverter(System.Text.Json.JsonNamingPolicy.CamelCase)));
+
 var app = builder.Build();
 app.Use(async (context, next) =>
 {
@@ -142,6 +145,23 @@ app.MapPut("/api/soulbound", async (DashboardStore store, HttpContext context, C
     return Results.NoContent();
 });
 app.MapGet("/api/whitelist", (DashboardStore store, CancellationToken ct) => store.ReadWhitelistAsync(ct));
+app.MapGet("/api/deals", async (DashboardStore store, ItemVendorStore vendor, string? model, decimal? minRoi, long? minProfit,
+    decimal? minSold, decimal? minRate, CancellationToken ct) =>
+{
+    var defaults = new DealSettings();
+    var sellModel = SellModel.Conservative;
+    if (model is not null && !Enum.TryParse(model, ignoreCase: true, out sellModel) || !Enum.IsDefined(sellModel)
+        || minRoi is < -1 or > 100 || minProfit is < 0 or > 100_000_000_000 || minSold is < 0 or > 1_000_000 || minRate is < 0 or > 1)
+    {
+        return Results.BadRequest(new { error = "Invalid deal filter." });
+    }
+
+    var settings = new DealSettings(sellModel, minRoi ?? defaults.MinRoi, minProfit ?? defaults.MinProfit,
+        minSold ?? defaults.MinSoldPerDay, minRate ?? defaults.MinSaleRate);
+    var items = (await store.ReadWhitelistAsync(ct)).Items;
+    var deals = await DealFinder.FindAsync(items, id => vendor.ReadAsync(id, ct), settings);
+    return Results.Ok(new DealPage(settings, items.Max(item => item.ScannedAt), items.Count, deals));
+});
 app.MapGet("/api/items/untracked", async (DashboardStore store, string? search, int? page, string? sort, string? dir, CancellationToken ct) =>
     search?.Length > 100 || page is < 1 or > 10000
         || sort is not null && !DashboardStore.UntrackedSortColumns.ContainsKey(sort) || dir is not (null or "asc" or "desc")
