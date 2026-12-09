@@ -23,13 +23,12 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 
 ## Scheduled import (GitHub Actions)
 
-`.github/workflows/import-prices.yml` runs hourly. It imports only when the UTC hour is a multiple of `IMPORT_INTERVAL_HOURS`,
-so the default runs at 00, 02, 04 … UTC. It can also be started manually from the Actions tab.
+`.github/workflows/import-prices.yml` imports every two hours at 00:17, 02:17, 04:17, etc. UTC
+(`17 */2 * * *`). It can also be started manually from the Actions tab.
 
 | Setting (repo → Settings → Secrets and variables → Actions) | Kind | Default | Purpose |
 | --- | --- | --- | --- |
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
-| `IMPORT_INTERVAL_HOURS` | variable | `2` | Import every N hours (1–24). |
 | `TSM_RETENTION_DAYS` | variable | `14` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
 | `TSM_USE_WHITELIST` | variable | `false` | `true` = only store prices for item ids in `item_whitelist`. |
 

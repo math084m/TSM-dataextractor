@@ -2,8 +2,8 @@ name: Import TSM prices
 
 on:
   schedule:
-    # Runs hourly; the "Check interval" step decides whether this hour is due.
-    - cron: "17 * * * *"
+    # Every two hours at minute 17 (UTC), away from the busy start of the hour.
+    - cron: "17 */2 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -18,34 +18,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Check interval
-        id: due
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INTERVAL_HOURS: ${{ vars.IMPORT_INTERVAL_HOURS || '2' }}
-        run: |
-          if ! [[ "$INTERVAL_HOURS" =~ ^[0-9]+$ ]] || (( INTERVAL_HOURS < 1 || INTERVAL_HOURS > 24 )); then
-            echo "::error::IMPORT_INTERVAL_HOURS must be a whole number between 1 and 24 (got '$INTERVAL_HOURS')."
-            exit 1
-          fi
-          hour=$(date -u +%-H)
-          if [[ "$EVENT_NAME" != "schedule" ]] || (( hour % INTERVAL_HOURS == 0 )); then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Skipping: UTC hour $hour is not a multiple of $INTERVAL_HOURS."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v4
-        if: steps.due.outputs.run == 'true'
 
       - uses: actions/setup-dotnet@v4
-        if: steps.due.outputs.run == 'true'
         with:
           dotnet-version: 10.0.x
 
       - name: Import prices
-        if: steps.due.outputs.run == 'true'
         env:
           TSM_CONNECTION_STRING: ${{ secrets.TSM_CONNECTION_STRING }}
           TSM_RETENTION_DAYS: ${{ vars.TSM_RETENTION_DAYS || '14' }}
