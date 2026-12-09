@@ -46,7 +46,18 @@ public sealed class TradingEngineTests
         var series = Series(1, 7_500, 7_400, 7_600);
         Assert.Equal("warming", TradingEngine.Evaluate(series with { Scans = series.Scans.TakeLast(5).ToList() }, Settings, Rich, Rich.Spendable).Status);
         Assert.Equal("illiquid", TradingEngine.Evaluate(series with { SoldPerDay = 0.5m }, Settings, Rich, Rich.Spendable).Status);
+        Assert.Equal("illiquid", TradingEngine.Evaluate(series with { SaleRate = 0.05m }, Settings, Rich, Rich.Spendable).Status);
         Assert.Equal("neutral", TradingEngine.Evaluate(Series(1, 9_500), Settings, Rich, Rich.Spendable).Status);
+    }
+
+    [Fact]
+    public void Watches_a_dip_whose_whole_position_earns_under_the_minimum_gold()
+    {
+        // 8 sold/day caps the position at 2 units × 1500c = 3000c, under the 1g minimum position profit.
+        var small = TradingEngine.Evaluate(Series(1, 7_500, 7_400, 7_600) with { SoldPerDay = 8 }, Settings, Rich, Rich.Spendable);
+
+        Assert.Equal(("watch", 2, 3_000L), (small.Status, small.Quantity, small.ExpectedProfit));
+        Assert.Contains(small.Reasons, r => r.Contains("under the minimum"));
     }
 
     [Fact]

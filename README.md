@@ -224,7 +224,8 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   a volatility stop and fixed-fractional sizing. Fair value = median of the 3-day median realm min buyout, the 3-day median
   market value and the EU average sale price; σ = robust (MAD) volatility of log min buyout. **Buy** (a limit order: buy up
   to Qty at ≤ the shown price) needs the price ≥ 20% (or 2σ) under fair value, expected ROI after the 5% cut ≥ 15%,
-  RSI ≤ 35, no new low in the latest scan, and ≥ 1 EU sale/day at ≥ 10% sale rate. Size = 2% of equity (liquid gold +
+  RSI ≤ 35, no new low in the latest scan, ≥ 1 EU sale/day at ≥ 10% sale rate, and ≥ 1g expected profit for the whole
+  position (Qty × net gain per unit). Size = 2% of equity (liquid gold +
   holdings after the cut) at risk against a stop of max(15%, 3σ), capped at 25% of equity and 25% of a day of EU sales,
   and never spending below **Keep at least** (default 150g, saved in the browser). Spendable gold goes to the best expected
   ROI first. Items need 12 realm scans (1 day) before they can signal. The **signal log** replays every stored scan of the
