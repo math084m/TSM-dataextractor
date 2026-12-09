@@ -5,7 +5,24 @@ const labels = { bags: "Bags", bank: "Bank", mail: "Mail", auctions: "Auctions" 
 const vaults = { bags: "Bags", bank: "Bank", mail: "Mail" };
 const symbols = { bags: "\u25a7", bank: "\u25c8", mail: "\u2709", auctions: "\u2696" };
 const kinds = { buy: "Purchase", sale: "Sale", expired: "Expired", cancelled: "Cancelled", income: "Income", expense: "Expense" };
-const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0 };
+const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0,
+  sorts: { inventory: { key: "value", dir: "desc" }, auctions: { key: "value", dir: "desc" }, tracked: { key: "name", dir: "asc" },
+    untracked: { key: "gold", dir: "desc" }, trades: { key: "when", dir: "desc" } } };
+// Columns that sort A-Z first; every other column starts highest/newest first.
+const ascendingFirst = new Set(["name", "item", "character", "note", "kind"]);
+
+// Stable sort by one accessor; missing values always go last.
+function sortRows(rows, sort, accessors) {
+  const value = accessors[sort.key];
+  if (!value) return rows;
+  const factor = sort.dir === "asc" ? 1 : -1;
+  return rows.sort((a, b) => {
+    const x = value(a), y = value(b);
+    const missingX = x === null || x === undefined || Number.isNaN(x), missingY = y === null || y === undefined || Number.isNaN(y);
+    if (missingX || missingY) return missingX - missingY;
+    return (typeof x === "string" ? x.localeCompare(y, undefined, { sensitivity: "base" }) : x - y) * factor;
+  });
+}
 const number = value => new Intl.NumberFormat().format(value);
 const dateTime = value => new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const node = (tag, className, text) => {
@@ -293,11 +310,18 @@ function renderInventory() {
     group.quantity += item.quantity;
     group.locations[item.location] = (group.locations[item.location] || 0) + item.quantity;
   }
-  const items = [...byItem.values()];
-  const sort = $("sort").value;
-  items.sort((a, b) => sort === "name" ? itemName(a).localeCompare(itemName(b))
-    : sort === "quantity" ? b.quantity - a.quantity || itemName(a).localeCompare(itemName(b))
-      : (unitValue(b) ?? -1) * b.quantity - (unitValue(a) ?? -1) * a.quantity || itemName(a).localeCompare(itemName(b)));
+  const items = [...byItem.values()].sort((a, b) => itemName(a).localeCompare(itemName(b)));
+  for (const item of items) {
+    item.price = unitValue(item);
+    item.sellable = Object.entries(item.locations).reduce((sum, [location, quantity]) => sum + quantity * sellableShare(item, location), 0);
+    item.value = item.price === null ? null : Math.round(item.price * item.sellable);
+    item.basis = unitCost(item);
+    item.gain = item.price === null || !item.basis ? null : Math.round((item.price - item.basis.value) * item.sellable);
+  }
+  sortRows(items, state.sorts.inventory, {
+    name: itemName, bags: item => item.locations.bags || 0, bank: item => item.locations.bank || 0, mail: item => item.locations.mail || 0,
+    total: item => item.quantity, unit: item => item.price, value: item => item.value, cost: item => item.basis?.value, gain: item => item.gain
+  });
   $("inventory-meta").textContent = `${number(items.length)} item strings \u00b7 ${number(items.reduce((sum, item) => sum + item.quantity, 0))} units shown \u00b7 ${state.character || "all characters"}${state.location ? ` \u00b7 ${labels[state.location]}` : ""}`;
   $("inventory-table").hidden = state.mode !== "items";
   $("inventory-locations").hidden = state.mode !== "locations";
@@ -314,7 +338,8 @@ function renderInventory() {
   }));
   if (!items.length) $("inventory-table").replaceChildren(empty("Nothing in this view", "Try another character, location, or search. Empty caches are visible in Verify by location."));
   else {
-    const table = createTable(["Item", "Bags", "Bank", "Mail", "Total", "Market / unit", "Stock value", "Cost / unit", "Unrealized"]);
+    const table = createTable(["Item", "Bags", "Bank", "Mail", "Total", "Market / unit", "Stock value", "Cost / unit", "Unrealized"],
+      { name: "inventory", keys: ["name", "bags", "bank", "mail", "total", "unit", "value", "cost", "gain"], onSort: renderInventory });
     for (const item of items) {
       const row = node("tr");
       const cell = node("td");
@@ -322,13 +347,11 @@ function renderInventory() {
       row.append(cell);
       for (const location of Object.keys(vaults)) row.append(node("td", `numeric${item.locations[location] ? "" : " dim"}`, item.locations[location] ? number(item.locations[location]) : "\u2014"));
       row.append(node("td", "numeric quantity", number(item.quantity)));
-      const price = unitValue(item);
       const unit = node("td", "numeric");
       const value = node("td", "numeric");
-      unit.append(money(price));
-      const sellable = Object.entries(item.locations).reduce((sum, [location, quantity]) => sum + quantity * sellableShare(item, location), 0);
-      value.append(money(price === null ? null : Math.round(price * sellable)));
-      const basis = unitCost(item);
+      unit.append(money(item.price));
+      value.append(money(item.value));
+      const basis = item.basis;
       const costCell = node("td", "numeric cost-cell");
       costCell.append(money(basis ? Math.round(basis.value) : null));
       if (basis?.cost.estimatedUnits) {
@@ -337,7 +360,7 @@ function renderInventory() {
         costCell.append(flag);
       }
       const gain = node("td", "numeric");
-      gain.append(price === null || !basis ? money(null) : money(Math.round((price - basis.value) * sellable), true));
+      gain.append(item.gain === null ? money(null) : money(item.gain, true));
       row.append(unit, value, costCell, gain);
       table.tBodies[0].append(row);
     }
@@ -402,11 +425,17 @@ function renderAuctions() {
     metric("Characters selling", number(sellers.size), `${number(caches.filter(([, cache]) => cache).length)}/${number(roster.length)} auction caches saved`, "\u2659"),
     metric("Newest auction cache", caches.some(([, cache]) => cache) ? freshness(caches.reduce((newest, [, cache]) => cache && cache.savedAt > newest ? cache.savedAt : newest, "")).replace("Saved ", "") : "\u2014", "Updated when TSM saves after an AH visit", "\u25f7")
   );
-  rows.sort((a, b) => (unitValue(b) ?? -1) * b.quantity - (unitValue(a) ?? -1) * a.quantity || itemName(a).localeCompare(itemName(b)) || a.character.localeCompare(b.character));
+  const rowValue = item => { const price = unitValue(item); return price === null ? null : price * item.quantity; };
+  rows.sort((a, b) => itemName(a).localeCompare(itemName(b)) || a.character.localeCompare(b.character));
+  sortRows(rows, state.sorts.auctions, {
+    name: itemName, character: item => item.character, quantity: item => item.quantity, unit: unitValue, value: rowValue,
+    saved: item => new Date(item.savedAt).getTime()
+  });
   $("auction-meta").textContent = `${number(rows.length)} listings grouped by item and character \u00b7 ${state.character || "all characters"}`;
   if (!rows.length) $("auction-table").replaceChildren(empty("No active auctions", "Nothing listed in the saved caches. Post on the Auction House, then /reload or log out so TSM saves."));
   else {
-    const table = createTable(["Item", "Character", "Quantity", "Market / unit", "Market value", "Cache saved"]);
+    const table = createTable(["Item", "Character", "Quantity", "Market / unit", "Market value", "Cache saved"],
+      { name: "auctions", keys: ["name", "character", "quantity", "unit", "value", "saved"], onSort: renderAuctions });
     for (const item of rows) {
       const row = node("tr");
       const cell = node("td");
@@ -430,12 +459,33 @@ function renderAuctions() {
   }));
 }
 
-function createTable(headers) {
+// sort = { name: key in state.sorts, keys: sort key per header (null = not sortable), onSort: re-render callback }.
+function createTable(headers, sort) {
   const table = node("table");
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    row.append(node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/.test(headers[index]) ? "numeric" : "", headers[index]));
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/.test(headers[index]) ? "numeric" : "");
+    const key = sort?.keys[index];
+    if (!key) {
+      th.textContent = headers[index];
+      row.append(th);
+      continue;
+    }
+    const current = state.sorts[sort.name];
+    const active = current.key === key;
+    th.setAttribute("aria-sort", active ? (current.dir === "asc" ? "ascending" : "descending") : "none");
+    const button = node("button", `sort-button${active ? " active" : ""}`, headers[index]);
+    button.type = "button";
+    button.title = `Sort by ${headers[index].toLowerCase()}`;
+    button.append(node("span", "sort-indicator", active ? (current.dir === "asc" ? "\u25b2" : "\u25bc") : "\u2195"));
+    button.addEventListener("click", () => {
+      if (current.key === key) current.dir = current.dir === "asc" ? "desc" : "asc";
+      else Object.assign(current, { key, dir: ascendingFirst.has(key) ? "asc" : "desc" });
+      sort.onSort();
+    });
+    th.append(button);
+    row.append(th);
   }
   head.append(row);
   table.append(head, node("tbody"));
@@ -777,15 +827,17 @@ async function loadUntracked() {
   const version = ++state.untrackedVersion;
   $("untracked-prev").disabled = $("untracked-next").disabled = true;
   try {
-    const data = await request(`/api/items/untracked?page=${state.untrackedPage}&search=${encodeURIComponent($("tracked-search").value.trim().slice(0, 100))}`);
+    const sort = state.sorts.untracked;
+    const data = await request(`/api/items/untracked?page=${state.untrackedPage}&sort=${sort.key}&dir=${sort.dir}&search=${encodeURIComponent($("tracked-search").value.trim().slice(0, 100))}`);
     if (version !== state.untrackedVersion || state.trackedMode !== "untracked") return;
     const pages = Math.max(1, Math.ceil(data.total / data.pageSize));
-    $("tracked-meta").textContent = `${number(data.total)} item${data.total === 1 ? "" : "s"} not tracked \u00b7 sorted by EU gold traded per day`;
+    $("tracked-meta").textContent = `${number(data.total)} item${data.total === 1 ? "" : "s"} not tracked`;
     $("untracked-page").textContent = `Page ${number(data.page)} of ${number(pages)}`;
     $("untracked-prev").disabled = data.page <= 1;
     $("untracked-next").disabled = data.page >= pages;
     if (!data.items.length) { $("tracked-table").replaceChildren(empty("No matches", "Try another name or item ID.")); return; }
-    const table = createTable(["Item", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate", "EU gold/day"]);
+    const table = createTable(["Item", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate", "EU gold/day"],
+      { name: "untracked", keys: ["name", "realm", "min", "region", "sold", "rate", "gold"], onSort: () => { state.untrackedPage = 1; loadUntracked(); } });
     for (const entry of data.items) {
       const row = node("tr");
       const name = node("td");
@@ -844,7 +896,13 @@ function renderTracked() {
       : empty("No tracked items", "Add an item ID above, or use Track price history in an item breakdown."));
     return;
   }
-  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate"]);
+  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate"],
+    { name: "tracked", keys: ["name", "note", "realm", "min", "region", "sold", "rate"], onSort: renderTracked });
+  rows.sort((a, b) => (a.name || "").localeCompare(b.name || "") || a.itemId - b.itemId);
+  sortRows(rows, state.sorts.tracked, {
+    name: entry => entry.name || `Item #${entry.itemId}`, note: entry => entry.note || null, realm: entry => entry.realmMarketValue,
+    min: entry => entry.realmMinBuyout, region: entry => entry.regionMarketValue, sold: entry => entry.soldPerDay, rate: entry => entry.saleRate
+  });
   for (const entry of rows) {
     const row = node("tr");
     const name = node("td");
@@ -1060,7 +1118,8 @@ async function loadTrades() {
   $("prev").disabled = $("next").disabled = true;
   $("trades-table").replaceChildren(node("div", "empty", "Loading transactions..."));
   try {
-    const data = await request(`/api/trades?days=${$("days").value}&kind=${$("kind").value}&character=${encodeURIComponent(state.character)}&page=${state.page}`);
+    const sort = state.sorts.trades;
+    const data = await request(`/api/trades?days=${$("days").value}&kind=${$("kind").value}&character=${encodeURIComponent(state.character)}&page=${state.page}&sort=${sort.key}&dir=${sort.dir}`);
     if (version !== state.tradeVersion) return;
     const summary = data.summary;
     const cashFlow = summary.sold + summary.income - summary.bought - summary.expense;
@@ -1078,7 +1137,8 @@ async function loadTrades() {
       $("trades-table").replaceChildren(empty("No trading records in this view", "Try a longer date range or another filter. New transactions appear after TSM saves and the watcher imports them."));
       return;
     }
-    const table = createTable(["Event", "Item / type", "Character / source", "Quantity", "Unit price", "Amount", "When"]);
+    const table = createTable(["Event", "Item / type", "Character / source", "Quantity", "Unit price", "Amount", "When"],
+      { name: "trades", keys: ["kind", "item", "character", "quantity", "price", "amount", "when"], onSort: () => { state.page = 1; loadTrades(); } });
     for (const event of data.events) {
       const row = node("tr");
       const kind = node("td");
@@ -1143,7 +1203,6 @@ $("tracked-add").addEventListener("submit", async event => {
     body: JSON.stringify({ note: note || null }) }), $("tracked-error"), $("tracked-add"));
   if (saved) $("tracked-add").reset();
 });
-$("sort").addEventListener("change", renderInventory);
 $("items-mode").addEventListener("click", () => { state.mode = "items"; renderInventory(); });
 $("locations-mode").addEventListener("click", () => { state.mode = "locations"; renderInventory(); });
 for (const id of ["days", "kind"]) $(id).addEventListener("change", () => { state.page = 1; loadTrades(); });

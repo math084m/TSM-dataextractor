@@ -204,7 +204,22 @@ public sealed class DashboardStore : IAsyncDisposable
         return await command.ExecuteNonQueryAsync(ct) == 1;
     }
 
-    public async Task<TradePage> ReadTradesAsync(int days, string? character, string? kind, int page, CancellationToken ct)
+    /// <summary>Allowed trade sort keys and their (constant) SQL columns; anything else falls back to newest first.</summary>
+    public static readonly IReadOnlyDictionary<string, string> TradeSortColumns = new Dictionary<string, string>
+    {
+        ["when"] = "occurred_at", ["kind"] = "kind", ["item"] = "item_string", ["character"] = "player",
+        ["quantity"] = "quantity", ["price"] = "unit_price", ["amount"] = "amount"
+    };
+
+    /// <summary>Allowed untracked-item sort keys and their (constant) SQL columns.</summary>
+    public static readonly IReadOnlyDictionary<string, string> UntrackedSortColumns = new Dictionary<string, string>
+    {
+        ["name"] = "name", ["realm"] = "realm_market", ["min"] = "realm_min", ["region"] = "region_market",
+        ["sold"] = "sold_per_day", ["rate"] = "sale_rate", ["gold"] = "gold_per_day"
+    };
+
+    public async Task<TradePage> ReadTradesAsync(int days, string? character, string? kind, int page, CancellationToken ct,
+        string? sort = null, bool ascending = false)
     {
         await using var connection = await ledger.OpenConnectionAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
@@ -274,9 +289,10 @@ public sealed class DashboardStore : IAsyncDisposable
         }
 
         var events = new List<TradeEvent>();
-        await using (var command = Query("""
+        var orderBy = TradeSortColumns.TryGetValue(sort ?? "", out var column) ? column : "occurred_at";
+        await using (var command = Query($"""
             SELECT kind,item_string,entity_type,entity_id,quantity,unit_price,amount,player,other_player,source,occurred_at
-            FROM filtered ORDER BY occurred_at DESC,kind,id DESC LIMIT 50 OFFSET @offset
+            FROM filtered ORDER BY {orderBy} {(ascending ? "ASC" : "DESC")} NULLS LAST,occurred_at DESC,kind,id DESC LIMIT 50 OFFSET @offset
             """))
         {
             command.Parameters.AddWithValue("offset", (page - 1) * 50);
@@ -437,12 +453,14 @@ public sealed class DashboardStore : IAsyncDisposable
     /// Items in the current realm scan or region data that aren't tracked, by EU gold traded per day
     /// (sold per day × average sale price). Search matches name or exact item id.
     /// </summary>
-    public async Task<MarketItemPage> ReadUntrackedAsync(string? search, int page, CancellationToken ct)
+    public async Task<MarketItemPage> ReadUntrackedAsync(string? search, int page, CancellationToken ct,
+        string? sort = null, bool ascending = false)
     {
         const int PageSize = 50;
         search = search?.Trim() ?? "";
+        var orderBy = UntrackedSortColumns.TryGetValue(sort ?? "", out var column) ? column : "gold_per_day";
         await using var connection = await prices.OpenConnectionAsync(ct);
-        await using var command = Scoped(connection, """
+        await using var command = Scoped(connection, $$"""
             WITH items AS (
                 SELECT e.entity_id, e.name, NULLIF(p.market_value,0) AS realm_market, NULLIF(p.min_buyout,0) AS realm_min,
                        NULLIF(r.market_value,0) AS region_market, r.sold_per_day, r.sale_rate,
@@ -458,7 +476,7 @@ public sealed class DashboardStore : IAsyncDisposable
                   AND (@search='' OR e.name ILIKE '%' || @pattern || '%' ESCAPE '\' OR e.entity_id::text=@search)
             )
             SELECT entity_id, name, realm_market, realm_min, region_market, sold_per_day, sale_rate, gold_per_day, count(*) OVER ()
-            FROM items ORDER BY gold_per_day DESC, name, entity_id LIMIT @limit OFFSET @offset
+            FROM items ORDER BY {{orderBy}} {{(ascending ? "ASC" : "DESC")}} NULLS LAST, gold_per_day DESC, name, entity_id LIMIT @limit OFFSET @offset
             """);
         command.Parameters.AddWithValue("search", search);
         command.Parameters.AddWithValue("pattern", search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_"));

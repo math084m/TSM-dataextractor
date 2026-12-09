@@ -216,6 +216,8 @@ lowest buyout per 2-hour scan (daily averages/lows once rolled up), the EU regio
 sales as dots, plus median/low/high and how the latest lowest buyout compares with the median. A second chart shows EU
 units sold per day. The breakdown also has *Track price history* to add or remove the item from the whitelist.
 
+Click a column header to sort a table; click again to reverse. Paged tables (Not tracked, Trading ledger) sort on the server across all pages.
+
 Use **Refresh data** after the watcher imports a game save. There is no background polling to keep Neon awake.
 Inventory timestamps are SavedVariables file save times, not proof the bank/mail/AH was freshly scanned.
 The UI shows the last exported quantities, not a live game connection or bag-slot/equipment layout.

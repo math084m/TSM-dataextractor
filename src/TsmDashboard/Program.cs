@@ -77,15 +77,17 @@ app.MapGet("/api/items/{itemId:int}/vendor", async (int itemId, ItemVendorStore 
     itemId <= 0 ? Results.BadRequest() : Results.Ok(new { itemId, vendorSell = await vendor.ReadAsync(itemId, ct) }));
 app.MapGet("/api/items/{itemId:int}/history", async (int itemId, DashboardStore store, CancellationToken ct) =>
     itemId <= 0 ? Results.BadRequest() : Results.Ok(await store.ReadItemHistoryAsync(itemId, ct)));
-app.MapGet("/api/trades", async (DashboardStore store, int? days, string? character, string? kind, int? page, CancellationToken ct) =>
+app.MapGet("/api/trades", async (DashboardStore store, int? days, string? character, string? kind, int? page, string? sort, string? dir,
+    CancellationToken ct) =>
 {
     if (days is not (null or 0 or 7 or 30 or 90) || page is < 1 or > 10000
-        || character?.Length > 200 || kind is not (null or "" or "buy" or "sale" or "expired" or "cancelled" or "income" or "expense"))
+        || character?.Length > 200 || kind is not (null or "" or "buy" or "sale" or "expired" or "cancelled" or "income" or "expense")
+        || sort is not null && !DashboardStore.TradeSortColumns.ContainsKey(sort) || dir is not (null or "asc" or "desc"))
     {
         return Results.BadRequest(new { error = "Invalid trading filter." });
     }
 
-    return Results.Ok(await store.ReadTradesAsync(days ?? 30, character, kind, page ?? 1, ct));
+    return Results.Ok(await store.ReadTradesAsync(days ?? 30, character, kind, page ?? 1, ct, sort, dir == "asc"));
 });
 app.MapPost("/api/lots", async (DashboardStore store, HttpContext context, CancellationToken ct) =>
 {
@@ -140,10 +142,11 @@ app.MapPut("/api/soulbound", async (DashboardStore store, HttpContext context, C
     return Results.NoContent();
 });
 app.MapGet("/api/whitelist", (DashboardStore store, CancellationToken ct) => store.ReadWhitelistAsync(ct));
-app.MapGet("/api/items/untracked", async (DashboardStore store, string? search, int? page, CancellationToken ct) =>
+app.MapGet("/api/items/untracked", async (DashboardStore store, string? search, int? page, string? sort, string? dir, CancellationToken ct) =>
     search?.Length > 100 || page is < 1 or > 10000
+        || sort is not null && !DashboardStore.UntrackedSortColumns.ContainsKey(sort) || dir is not (null or "asc" or "desc")
         ? Results.BadRequest(new { error = "Invalid search." })
-        : Results.Ok(await store.ReadUntrackedAsync(search, page ?? 1, ct)));
+        : Results.Ok(await store.ReadUntrackedAsync(search, page ?? 1, ct, sort, dir == "asc")));
 app.MapPut("/api/whitelist/settings", async (DashboardStore store, HttpContext context, CancellationToken ct) =>
 {
     if (!context.Request.HasJsonContentType()) return Results.StatusCode(415);

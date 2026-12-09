@@ -106,6 +106,9 @@ public class DashboardTests
         Assert.Equal(58L, (await store.ReadTradesAsync(0, "Main", "", 1, ct)).Summary.Events);
         Assert.Equal(0L, (await store.ReadTradesAsync(30, "Main' OR 1=1 --", "", 1, ct)).Summary.Events);
         Assert.Equal(35750m, Assert.Single(first.Days).Bought);
+        Assert.Equal("sale", (await store.ReadTradesAsync(30, "Main", "", 1, ct, "amount")).Events[0].Kind);
+        Assert.Equal("expense", (await store.ReadTradesAsync(30, "Main", "", 1, ct, "amount", ascending: true)).Events[0].Kind);
+        Assert.Equal(7, (await store.ReadTradesAsync(30, "Main", "", 2, ct, "amount", ascending: true)).Events.Count);
         var dashboard = await store.ReadAsync(ct);
         Assert.Contains("Alt", dashboard.Characters);
         Assert.Contains("Main", dashboard.Characters);
