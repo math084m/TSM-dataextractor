@@ -2,9 +2,15 @@ using Npgsql;
 using TsmDataExtractor.Csv;
 using TsmDataExtractor.Data;
 
-const string DefaultSourceUrl = "https://public-data.tradeskillmaster.com/forever/eu/realm/normal-alliance/items.csv";
+string[] DefaultSourceUrls =
+[
+    "https://public-data.tradeskillmaster.com/forever/eu/realm/normal-alliance/items.csv",
+    "https://public-data.tradeskillmaster.com/forever/eu/region/items.csv"
+];
 const int DefaultRetentionDays = 14;
 const string DefaultConnectionString = "Host=localhost;Port=5432;Database=tsm;Username=tsm;Password=tsm-local";
+const string DefaultLedgerConnectionString = "Host=localhost;Port=5432;Database=tsm_ledger;Username=tsm;Password=tsm-local";
+var DefaultLedgerFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "TSM_Ledger_Forever");
 var usage = $$"""
     TSM public pricing data extractor (https://tradeskillmaster.com/public-data)
 
@@ -13,22 +19,36 @@ var usage = $$"""
       tsm-extractor rollup [--retention-days <days>]
       tsm-extractor import [<file-or-url>...] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
                            [--use-whitelist true|false]
+      tsm-extractor ledger [<folder-or-file>...] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
 
-    Without inputs, import downloads {{DefaultSourceUrl}}.
+    Without inputs, import downloads the realm prices and the region sale rates:
+      {{string.Join("\n      ", DefaultSourceUrls)}}
 
     Game, region and realm are read from TSM URLs/paths shaped like
       {game}/{region}/realm/{realm}/items.csv, {game}/{region}/commodities.csv, {game}/{region}/region/items.csv
     and can be overridden with the options. Realm-format item files without a realm are imported as commodities.
 
     After importing, realm/commodity snapshots older than the retention period are rolled up into
-    one row per item per day (auction_prices_daily) and deleted, to bound database size.
+    one row per item per day (auction_prices_daily) plus an hour-of-week price profile
+    (auction_price_profile) and deleted, to bound database size.
+
+    ledger imports TSM accounting CSVs archived by export_ledger.py ({tsmRealm}_{Kind}.csv, e.g. Normal_Buys.csv)
+    into the private ledger database, separate from the (shareable) price database.
+    A folder is searched in its _raw subfolder when present. Without inputs it reads {{DefaultLedgerFolder}}.
+    Pass TradeSkillMaster.lua files as additional inputs to refresh current bags, bank, mail, auctions and gold.
+    Rows already imported are skipped. --game/--region/--realm name the price data the ledger is joined to
+    (default forever/eu/normal-alliance). The ledger database reads prices from the price database
+    (--connection) via postgres_fdw; the price host must be reachable from the ledger database server.
 
     Options:
-      --connection <connectionString>  Npgsql string or postgresql:// URL. Defaults to
+      --connection <connectionString>  Price database: Npgsql string or postgresql:// URL. Defaults to
                                        $TSM_CONNECTION_STRING or the local docker-compose database.
+      --ledger-connection <connectionString>
+                                       Private ledger database. Defaults to $TSM_LEDGER_CONNECTION_STRING
+                                       or the tsm_ledger database in the local docker-compose server.
       --retention-days <days>          Days of full snapshot detail to keep; 0 keeps everything.
                                        Defaults to $TSM_RETENTION_DAYS or {{DefaultRetentionDays}}.
-      --use-whitelist true|false       Only store item prices for ids in the item_whitelist table.
+      --use-whitelist true|false       Only store items (prices and names) in item_whitelist.
                                        Defaults to $TSM_USE_WHITELIST or false.
 
     Examples:
@@ -63,16 +83,23 @@ for (var i = 1; i < args.Length; i++)
     }
 }
 
-var unknown = options.Keys.Except(["connection", "game", "region", "realm", "retention-days", "use-whitelist"], StringComparer.OrdinalIgnoreCase).ToList();
+var unknown = options.Keys.Except(["connection", "ledger-connection", "game", "region", "realm", "retention-days", "use-whitelist"], StringComparer.OrdinalIgnoreCase).ToList();
 if (unknown.Count > 0)
 {
     Console.Error.WriteLine($"Unknown option(s): {string.Join(", ", unknown.Select(o => "--" + o))}");
     return 1;
 }
 
+var localEnvironment = ConnectionStrings.ReadLocalEnvironment();
 var connectionString = ConnectionStrings.Normalize(options.GetValueOrDefault("connection")
     ?? Environment.GetEnvironmentVariable("TSM_CONNECTION_STRING")
+    ?? localEnvironment.GetValueOrDefault("TSM_CONNECTION_STRING")
+    ?? localEnvironment.GetValueOrDefault("DATABASE_URL_UNPOOLED")
     ?? DefaultConnectionString);
+var ledgerConnectionString = ConnectionStrings.Normalize(options.GetValueOrDefault("ledger-connection")
+    ?? Environment.GetEnvironmentVariable("TSM_LEDGER_CONNECTION_STRING")
+    ?? localEnvironment.GetValueOrDefault("TSM_LEDGER_CONNECTION_STRING")
+    ?? DefaultLedgerConnectionString);
 
 var retentionText = options.GetValueOrDefault("retention-days") ?? Environment.GetEnvironmentVariable("TSM_RETENTION_DAYS");
 var retentionDays = DefaultRetentionDays;
@@ -107,7 +134,7 @@ switch (command)
     case "import":
         if (inputs.Count == 0)
         {
-            inputs.Add(DefaultSourceUrl);
+            inputs.AddRange(DefaultSourceUrls);
         }
 
         PriceImporter.Migrate(connectionString);
@@ -119,6 +146,15 @@ switch (command)
         PriceImporter.Migrate(connectionString);
         await RollUpAsync();
         return 0;
+
+    case "ledger":
+        if (inputs.Count == 0)
+        {
+            inputs.Add(DefaultLedgerFolder);
+        }
+
+        LedgerImporter.Migrate(ledgerConnectionString);
+        return await ImportLedgerAsync();
 
     default:
         Console.Error.WriteLine($"Unknown command '{command}'.");
@@ -177,6 +213,93 @@ async Task<int> ImportAllAsync()
     return failed ? 2 : 0;
 }
 
+
+async Task<int> ImportLedgerAsync()
+{
+    var target = new LedgerTarget(
+        options.GetValueOrDefault("game") ?? "forever",
+        options.GetValueOrDefault("region") ?? "eu",
+        options.GetValueOrDefault("realm") ?? "normal-alliance");
+    var files = new List<string>();
+    foreach (var input in inputs.Select(Path.GetFullPath))
+    {
+        if (Directory.Exists(input))
+        {
+            var folder = Directory.Exists(Path.Combine(input, "_raw")) ? Path.Combine(input, "_raw") : input;
+            files.AddRange(Directory.GetFiles(folder, "*_*.csv").Where(f => LedgerFileParser.TryParseFileName(f, out _, out _)).Order());
+        }
+        else if (File.Exists(input))
+        {
+            files.Add(input);
+        }
+        else
+        {
+            Console.Error.WriteLine($"Ledger input not found: {input}");
+            return 1;
+        }
+    }
+
+    if (files.Count == 0)
+    {
+        Console.Error.WriteLine("No ledger CSV or TradeSkillMaster.lua files found.");
+        return 1;
+    }
+
+    await using var database = NpgsqlDataSource.Create(ledgerConnectionString);
+    var importer = new LedgerImporter(database);
+    if (files.Any(path => !IsSavedVariables(path)))
+    {
+        await importer.LinkPricesAsync(connectionString);
+    }
+
+    var failed = false;
+    foreach (var path in files)
+    {
+        try
+        {
+            if (IsSavedVariables(path))
+            {
+                var info = new FileInfo(path);
+                var savedAt = info.LastWriteTimeUtc;
+                var size = info.Length;
+                var text = await File.ReadAllTextAsync(path);
+                var inventory = TsmInventory.Parse(text, target.Realm);
+                var balances = TsmInventory.ParseMoney(text, target.Realm);
+                info.Refresh();
+                if (info.LastWriteTimeUtc != savedAt || info.Length != size)
+                {
+                    throw new IOException("SavedVariables changed during the read; retry after WoW finishes saving.");
+                }
+
+                var updated = await importer.ImportInventoryAsync(target, savedAt, inventory);
+                var money = await importer.ImportCharacterMoneyAsync(target, savedAt, balances);
+                Console.WriteLine($"{info.Name}: {updated} new of {inventory.Count} inventory location snapshots, " +
+                                  $"{money} new of {balances.Count} character gold balances.");
+                continue;
+            }
+
+            if (!LedgerFileParser.TryParseFileName(path, out var tsmRealm, out var kind))
+            {
+                throw new InvalidDataException("Expected {tsmRealm}_{Kind}.csv or TradeSkillMaster.lua.");
+            }
+
+            using var reader = new StreamReader(path);
+            var file = LedgerFileParser.Parse(reader, tsmRealm, kind);
+            var stored = await importer.ImportAsync(target, file);
+            Console.WriteLine($"{Path.GetFileName(path)}: {stored} new of {file.RowCount} rows.");
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or NpgsqlException)
+        {
+            failed = true;
+            Console.Error.WriteLine($"Failed to import {path}: {ex.Message}");
+        }
+    }
+
+    return failed ? 2 : 0;
+}
+
+static bool IsSavedVariables(string path) =>
+    Path.GetFileName(path).Equals("TradeSkillMaster.lua", StringComparison.OrdinalIgnoreCase);
 
 async Task RollUpAsync()
 {

@@ -5,6 +5,7 @@ using TsmDataExtractor.Data;
 namespace TsmDataExtractor.Tests;
 
 /// <summary>Runs against a disposable PostgreSQL database set in TSM_TEST_CONNECTION_STRING; skipped otherwise.</summary>
+[Collection("Database")]
 public class PriceImporterTests
 {
     private static readonly string? ConnectionString = Environment.GetEnvironmentVariable("TSM_TEST_CONNECTION_STRING");
@@ -100,7 +101,54 @@ public class PriceImporterTests
     }
 
     [Fact]
-    public async Task Whitelist_limits_stored_prices_but_keeps_all_names()
+    public async Task Rollup_folds_snapshots_into_hour_of_week_profile()
+    {
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(ConnectionString), "TSM_TEST_CONNECTION_STRING is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        PriceImporter.Migrate(ConnectionString!);
+        await using var database = NpgsqlDataSource.Create(ConnectionString!);
+        var importer = new PriceImporter(database);
+        var realm = $"test-{Guid.NewGuid():N}";
+        var source = new DataSource("test", "us", realm, PriceScope.Realm, EntityType.Item);
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+
+        PriceFile Snapshot(DateOnly day, int hour, long minBuyout) => Parse($"""
+            itemId,name,marketValue,minBuyout,recent,historical,updatedAt
+            1,Copper Ore,100,{minBuyout},100,100,{day:yyyy-MM-dd}T{hour:00}:00:00Z
+            """);
+
+        // Same weekday, 04:00 and 05:00 UTC share a bucket; 06:00 starts the next one.
+        await importer.ImportAsync(source, Snapshot(today.AddDays(-28), 4, 50), "test", ct);
+        await importer.ImportAsync(source, Snapshot(today.AddDays(-21), 5, 200), "test", ct);
+        await importer.ImportAsync(source, Snapshot(today.AddDays(-21), 4, 0), "test", ct);
+        await importer.ImportAsync(source, Snapshot(today.AddDays(-21), 6, 100), "test", ct);
+        await importer.ImportAsync(source, Snapshot(today.AddDays(-7), 4, 100), "test", ct);
+        await importer.RollUpAsync(today.AddDays(-14), ct);
+
+        var bucket = ((int)today.DayOfWeek + 6) % 7 * 12 + 2;
+        await using var command = database.CreateCommand("""
+            SELECT bucket, samples, listed, listed_share, buyout_to_market, log_ratio_stddev
+            FROM auction_price_profile_stats WHERE realm = @realm AND entity_id = 1 ORDER BY bucket
+            """);
+        command.Parameters.AddWithValue("realm", realm);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var rows = new List<(int Bucket, int Samples, int Listed, double Share, double Ratio, double? StdDev)>();
+        while (await reader.ReadAsync(ct))
+        {
+            rows.Add((reader.GetInt16(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetDouble(3), reader.GetDouble(4),
+                reader.IsDBNull(5) ? null : reader.GetDouble(5)));
+        }
+
+        Assert.Equal([bucket, bucket + 1], rows.Select(r => r.Bucket));
+        var main = rows[0];
+        Assert.Equal((4, 3, 0.75), (main.Samples, main.Listed, main.Share));
+        Assert.Equal(1.0, main.Ratio, 9);
+        Assert.Equal(Math.Log(2), main.StdDev!.Value, 9);
+        Assert.Equal((1, 1, 1.0, (double?)null), (rows[1].Samples, rows[1].Listed, rows[1].Ratio, rows[1].StdDev));
+    }
+
+    [Fact]
+    public async Task Whitelist_stores_only_whitelisted_items()
     {
         Assert.SkipWhen(string.IsNullOrWhiteSpace(ConnectionString), "TSM_TEST_CONNECTION_STRING is not set.");
         var ct = TestContext.Current.CancellationToken;
@@ -142,7 +190,7 @@ public class PriceImporterTests
         prices.Parameters.AddWithValue("game_type", gameType);
         await using var reader = await prices.ExecuteReaderAsync(ct);
         Assert.True(await reader.ReadAsync(ct));
-        Assert.Equal((first.ToString(), 1, true, 2L), (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3)));
+        Assert.Equal((first.ToString(), 1, true, 1L), (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3)));
     }
 
     private static async Task<(int Samples, long Avg, long Min, long Max, long MinBuyout)> ReadDailyAsync(

@@ -15,7 +15,7 @@ public enum ImportOutcome
 public sealed record ImportResult(
     ImportOutcome Outcome, DataSource Source, DateTimeOffset? UpdatedAt, int RowCount, int StoredCount, bool WhitelistApplied);
 
-/// <param name="useWhitelist">Only store item prices whose id is in item_whitelist.</param>
+/// <param name="useWhitelist">Only store item prices and names whose id is in item_whitelist.</param>
 public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist = false)
 {
     public static void Migrate(string connectionString)
@@ -51,6 +51,12 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
         }
 
         await StageRowsAsync(connection, file.Rows, cancellationToken);
+        if (applyWhitelist)
+        {
+            await ExecuteAsync(connection, """
+                DELETE FROM staging s WHERE NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id = s.entity_id)
+                """, cancellationToken);
+        }
         await ExecuteAsync(connection, """
             INSERT INTO entities (game_type, entity_type, entity_id, name)
             SELECT @game_type, @entity_type, entity_id, name FROM staging
@@ -61,12 +67,6 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
             ("game_type", source.GameType),
             ("entity_type", ToDb(source.EntityType)));
 
-        if (applyWhitelist)
-        {
-            await ExecuteAsync(connection, """
-                DELETE FROM staging s WHERE NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id = s.entity_id)
-                """, cancellationToken);
-        }
 
         var insertPrices = file.Format == PriceFileFormat.Auction
             ? """
@@ -89,7 +89,7 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
 
     /// <summary>
     /// Rolls realm/commodity snapshots from UTC days before <paramref name="cutoffDay"/> into
-    /// auction_prices_daily and deletes them. Returns the number of snapshots rolled up.
+    /// auction_prices_daily and auction_price_profile, then deletes them. Returns the number of snapshots rolled up.
     /// </summary>
     public async Task<int> RollUpAsync(DateOnly cutoffDay, CancellationToken cancellationToken = default)
     {
@@ -121,6 +121,28 @@ public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist =
                 min_buyout_min = LEAST(d.min_buyout_min, EXCLUDED.min_buyout_min),
                 recent_avg = merge_avg(d.recent_avg, d.samples, EXCLUDED.recent_avg, EXCLUDED.samples),
                 historical_avg = merge_avg(d.historical_avg, d.samples, EXCLUDED.historical_avg, EXCLUDED.samples)
+            """, cancellationToken, ("cutoff", cutoff));
+        await ExecuteAsync(connection, $"""
+            INSERT INTO auction_price_profile AS f (
+                data_source_id, entity_id, bucket, samples, listed, log_ratio_sum, log_ratio_sq_sum)
+            SELECT data_source_id, entity_id, bucket, count(*)::integer, count(log_ratio)::integer,
+                   coalesce(sum(log_ratio), 0), coalesce(sum(log_ratio * log_ratio), 0)
+            FROM (
+                SELECT s.data_source_id, p.entity_id,
+                       ((extract(isodow FROM s.updated_at AT TIME ZONE 'UTC') - 1) * 12
+                        + extract(hour FROM s.updated_at AT TIME ZONE 'UTC')::integer / 2)::smallint AS bucket,
+                       CASE WHEN p.min_buyout > 0 AND p.market_value > 0
+                            THEN ln(p.min_buyout::double precision / p.market_value) END AS log_ratio
+                FROM snapshots s
+                JOIN auction_prices p ON p.snapshot_id = s.id
+                WHERE s.id IN ({Expired})
+            ) expired
+            GROUP BY data_source_id, entity_id, bucket
+            ON CONFLICT (data_source_id, entity_id, bucket) DO UPDATE SET
+                samples = f.samples + EXCLUDED.samples,
+                listed = f.listed + EXCLUDED.listed,
+                log_ratio_sum = f.log_ratio_sum + EXCLUDED.log_ratio_sum,
+                log_ratio_sq_sum = f.log_ratio_sq_sum + EXCLUDED.log_ratio_sq_sum
             """, cancellationToken, ("cutoff", cutoff));
 
         await using var delete = new NpgsqlCommand($"DELETE FROM snapshots WHERE id IN ({Expired})", connection);
