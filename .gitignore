@@ -67,3 +67,5 @@ nunit-*.xml
 .neon
 .env.local
 /items.csv
+/scheduler/.wrangler/
+/scheduler/.dev.vars*

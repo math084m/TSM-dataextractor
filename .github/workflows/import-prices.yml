@@ -1,9 +1,7 @@
 name: Import TSM prices
 
 on:
-  schedule:
-    # Every two hours at minute 17 (UTC), away from the busy start of the hour.
-    - cron: "17 */2 * * *"
+  # Started every two hours by the Cloudflare Worker in scheduler/ (GitHub's own cron proved unreliable).
   workflow_dispatch:
 
 concurrency:

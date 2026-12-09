@@ -23,10 +23,10 @@ Realm-format item files without a realm are stored as commodities.
 Pending SQL migrations (`src/TsmDataExtractor/Migrations`, applied with Migr8) run automatically; `migrate` runs them alone.
 Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `TSM_CONNECTION_STRING`, else the docker-compose database.
 
-## Scheduled import (GitHub Actions)
+## Scheduled import (GitHub Actions + Cloudflare)
 
-`.github/workflows/import-prices.yml` imports every two hours at 00:17, 02:17, 04:17, etc. UTC
-(`17 */2 * * *`). It can also be started manually from the Actions tab.
+`.github/workflows/import-prices.yml` runs the import. It has no GitHub cron (GitHub never fired it); the Cloudflare
+Worker below starts it every two hours. It can also be started manually from the Actions tab.
 
 | Setting (repo → Settings → Secrets and variables → Actions) | Kind | Default | Purpose |
 | --- | --- | --- | --- |
@@ -34,7 +34,29 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 | `TSM_RETENTION_DAYS` | variable | `30` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
 | `TSM_USE_WHITELIST` | variable | unset | Optional override of the whitelist switch (`true`/`false`). Unset = use the switch in Gilded (`import_settings`). |
 
-GitHub may delay scheduled runs at busy times, and disables schedules in public repositories after 60 days without repository activity.
+### Scheduler (Cloudflare Workers, free)
+
+The Worker in `scheduler` dispatches the workflow on `main` every two hours at 00:00, 02:00, ..., 22:00 UTC
+(`0 */2 * * *`). Publishing `{ "body": { "action": "import-prices" } }`
+to `trigger-queue` also dispatches an immediate run. GitHub runs importer on its free standard runner; database
+connection string stays in GitHub. No public Worker endpoint is needed.
+
+1. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to this repository,
+   with repository permission **Actions: Read and write**. Do not use your regular CLI token.
+2. From the repository root, run the commands below. Paste the token only at Wrangler's secret prompt. On first setup,
+   accept the prompt to create the Worker.
+
+   ```powershell
+   npx --yes wrangler@4 login
+   npx --yes wrangler@4 secret put GITHUB_DISPATCH_TOKEN --config scheduler\wrangler.json
+   npx --yes wrangler@4 deploy --config scheduler\wrangler.json
+   ```
+
+3. Allow up to 15 minutes for the trigger to propagate. After the next slot, check the Worker's logs for the run ID and
+   confirm that run succeeded in GitHub Actions. Cloudflare-triggered runs appear as `workflow_dispatch`.
+4. When the token expires, replace it with `wrangler secret put` again.
+   Publish queue messages with a Cloudflare API token that has **Queues Edit** permission; failed jobs go to
+   `trigger-queue-dlq` after three retries.
 
 ## Hosting (free): Neon
 

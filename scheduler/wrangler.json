@@ -1,0 +1,27 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "tsm-price-scheduler",
+  "main": "dispatch.mjs",
+  "compatibility_date": "2026-12-09",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    "crons": ["0 */2 * * *"]
+  },
+  "queues": {
+    "consumers": [
+      {
+        "queue": "trigger-queue",
+        "max_batch_size": 1,
+        "max_retries": 3,
+        "dead_letter_queue": "trigger-queue-dlq"
+      }
+    ]
+  },
+  "secrets": {
+    "required": ["GITHUB_DISPATCH_TOKEN"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}
