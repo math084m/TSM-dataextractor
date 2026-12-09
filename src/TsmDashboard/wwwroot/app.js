@@ -465,7 +465,7 @@ function createTable(headers, sort) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/.test(headers[index]) ? "numeric" : "");
+    const th = node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/i.test(headers[index]) ? "numeric" : "");
     const key = sort?.keys[index];
     if (!key) {
       th.textContent = headers[index];
