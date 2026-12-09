@@ -12,6 +12,7 @@ var usage = $$"""
       tsm-extractor migrate
       tsm-extractor rollup [--retention-days <days>]
       tsm-extractor import [<file-or-url>...] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
+                           [--use-whitelist true|false]
 
     Without inputs, import downloads {{DefaultSourceUrl}}.
 
@@ -27,6 +28,8 @@ var usage = $$"""
                                        $TSM_CONNECTION_STRING or the local docker-compose database.
       --retention-days <days>          Days of full snapshot detail to keep; 0 keeps everything.
                                        Defaults to $TSM_RETENTION_DAYS or {{DefaultRetentionDays}}.
+      --use-whitelist true|false       Only store item prices for ids in the item_whitelist table.
+                                       Defaults to $TSM_USE_WHITELIST or false.
 
     Examples:
       tsm-extractor import
@@ -60,7 +63,7 @@ for (var i = 1; i < args.Length; i++)
     }
 }
 
-var unknown = options.Keys.Except(["connection", "game", "region", "realm", "retention-days"], StringComparer.OrdinalIgnoreCase).ToList();
+var unknown = options.Keys.Except(["connection", "game", "region", "realm", "retention-days", "use-whitelist"], StringComparer.OrdinalIgnoreCase).ToList();
 if (unknown.Count > 0)
 {
     Console.Error.WriteLine($"Unknown option(s): {string.Join(", ", unknown.Select(o => "--" + o))}");
@@ -77,6 +80,21 @@ if (!string.IsNullOrWhiteSpace(retentionText) && (!int.TryParse(retentionText, o
 {
     Console.Error.WriteLine($"Retention days must be a whole number >= 0 (got '{retentionText}').");
     return 1;
+}
+
+var whitelistText = options.GetValueOrDefault("use-whitelist") ?? Environment.GetEnvironmentVariable("TSM_USE_WHITELIST");
+bool useWhitelist;
+switch (whitelistText?.Trim().ToLowerInvariant())
+{
+    case null or "" or "false" or "0" or "no":
+        useWhitelist = false;
+        break;
+    case "true" or "1" or "yes":
+        useWhitelist = true;
+        break;
+    default:
+        Console.Error.WriteLine($"Use whitelist must be true or false (got '{whitelistText}').");
+        return 1;
 }
 
 switch (command)
@@ -113,7 +131,7 @@ async Task<int> ImportAllAsync()
     await using var database = NpgsqlDataSource.Create(connectionString);
     using var http = new HttpClient();
     http.DefaultRequestHeaders.UserAgent.ParseAdd("TsmDataExtractor/1.0");
-    var importer = new PriceImporter(database);
+    var importer = new PriceImporter(database, useWhitelist);
     var overrides = new SourceLocation(
         options.GetValueOrDefault("game"), options.GetValueOrDefault("region"), options.GetValueOrDefault("realm"));
 
@@ -142,12 +160,14 @@ async Task<int> ImportAllAsync()
             var result = await importer.ImportAsync(source, file, origin);
             Console.WriteLine(result.Outcome switch
             {
-                ImportOutcome.Imported => $"Imported {result.RowCount} rows for {source} (scan {result.UpdatedAt:u}).",
+                ImportOutcome.Imported when result.WhitelistApplied =>
+                    $"Imported {result.StoredCount} of {result.RowCount} rows (whitelist) for {source} (scan {result.UpdatedAt:u}).",
+                ImportOutcome.Imported => $"Imported {result.StoredCount} rows for {source} (scan {result.UpdatedAt:u}).",
                 ImportOutcome.AlreadyImported => $"Skipped {source}: scan {result.UpdatedAt:u} already imported.",
                 _ => $"Skipped {source}: file has no rows."
             });
         }
-        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IOException or HttpRequestException or FormatException or OverflowException)
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IOException or HttpRequestException or FormatException or OverflowException or InvalidOperationException)
         {
             failed = true;
             Console.Error.WriteLine($"Failed to import {input}: {ex.Message}");

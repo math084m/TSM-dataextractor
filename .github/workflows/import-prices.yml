@@ -49,6 +49,7 @@ jobs:
         env:
           TSM_CONNECTION_STRING: ${{ secrets.TSM_CONNECTION_STRING }}
           TSM_RETENTION_DAYS: ${{ vars.TSM_RETENTION_DAYS || '14' }}
+          TSM_USE_WHITELIST: ${{ vars.TSM_USE_WHITELIST || 'false' }}
         run: |
           if [[ -z "$TSM_CONNECTION_STRING" ]]; then
             echo "::error::Repository secret TSM_CONNECTION_STRING is not set."

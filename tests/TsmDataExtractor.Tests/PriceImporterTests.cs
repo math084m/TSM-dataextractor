@@ -99,6 +99,52 @@ public class PriceImporterTests
         Assert.Equal([(oldDay, 200L), (today, 500L)], days);
     }
 
+    [Fact]
+    public async Task Whitelist_limits_stored_prices_but_keeps_all_names()
+    {
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(ConnectionString), "TSM_TEST_CONNECTION_STRING is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        PriceImporter.Migrate(ConnectionString!);
+        await using var database = NpgsqlDataSource.Create(ConnectionString!);
+        var gameType = $"wl-{Guid.NewGuid():N}";
+        var source = new DataSource(gameType, "us", "realm", PriceScope.Realm, EntityType.Item);
+        var first = 900_000_000 + Random.Shared.Next(1_000_000) * 2;
+        var second = first + 1;
+        var file = Parse($"""
+            itemId,name,marketValue,minBuyout,recent,historical,updatedAt
+            {first},Kept,100,90,95,80,2026-12-08T15:18:09Z
+            {second},Dropped,200,190,195,180,2026-12-08T15:18:09Z
+            """);
+
+        await using (var clear = database.CreateCommand("DELETE FROM item_whitelist WHERE item_id IN (@a, @b)"))
+        {
+            clear.Parameters.AddWithValue("a", first);
+            clear.Parameters.AddWithValue("b", second);
+            await clear.ExecuteNonQueryAsync(ct);
+        }
+
+        await using (var add = database.CreateCommand("INSERT INTO item_whitelist (item_id) VALUES (@id)"))
+        {
+            add.Parameters.AddWithValue("id", first);
+            await add.ExecuteNonQueryAsync(ct);
+        }
+
+        var result = await new PriceImporter(database, useWhitelist: true).ImportAsync(source, file, "test", ct);
+
+        Assert.Equal((ImportOutcome.Imported, 2, 1, true), (result.Outcome, result.RowCount, result.StoredCount, result.WhitelistApplied));
+        await using var prices = database.CreateCommand("""
+            SELECT string_agg(p.entity_id::text, ','), max(s.row_count), bool_and(s.whitelist_applied),
+                   (SELECT count(*) FROM entities WHERE game_type = @game_type)
+            FROM auction_prices p JOIN snapshots s ON s.id = p.snapshot_id
+            JOIN data_sources ds ON ds.id = s.data_source_id
+            WHERE ds.game_type = @game_type
+            """);
+        prices.Parameters.AddWithValue("game_type", gameType);
+        await using var reader = await prices.ExecuteReaderAsync(ct);
+        Assert.True(await reader.ReadAsync(ct));
+        Assert.Equal((first.ToString(), 1, true, 2L), (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3)));
+    }
+
     private static async Task<(int Samples, long Avg, long Min, long Max, long MinBuyout)> ReadDailyAsync(
         NpgsqlDataSource database, string realm, DateOnly day, CancellationToken ct)
     {

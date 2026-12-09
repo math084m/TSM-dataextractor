@@ -31,6 +31,7 @@ so the default runs at 00, 02, 04 … UTC. It can also be started manually from 
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
 | `IMPORT_INTERVAL_HOURS` | variable | `2` | Import every N hours (1–24). |
 | `TSM_RETENTION_DAYS` | variable | `14` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
+| `TSM_USE_WHITELIST` | variable | `false` | `true` = only store prices for item ids in `item_whitelist`. |
 
 GitHub may delay scheduled runs at busy times, and disables schedules in public repositories after 60 days without repository activity.
 
@@ -50,6 +51,22 @@ Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. Wit
 1.3M rows (~180 MB). Rolled-up daily rows add about 1 MB a day (~375 MB a year), so 1 GB lasts roughly two years.
 Lower `TSM_RETENTION_DAYS` to stretch it further.
 
+## Item whitelist
+
+The whitelist is maintained by hand in the `item_whitelist` table. It is used only when `TSM_USE_WHITELIST` is `true`
+(CLI: `--use-whitelist true`); the default imports every item. Item names (`entities`) are still stored for all items,
+so ids can be found by name:
+
+```sql
+SELECT entity_id, name FROM entities WHERE name ILIKE '%copper%';
+INSERT INTO item_whitelist (item_id, note) VALUES (2770, 'Copper Ore');
+SELECT * FROM item_whitelist_named;
+```
+
+Enabling the whitelist with an empty table fails the import instead of storing nothing. Turning it on does not delete
+previously stored prices for other items. `snapshots.whitelist_applied` shows which snapshots were filtered, and
+`snapshots.row_count` is the number of rows stored.
+
 ## Schema
 
 | Table / view | Contents |
@@ -59,6 +76,7 @@ Lower `TSM_RETENTION_DAYS` to stretch it further.
 | `entities` | Item / pet species names per game type (trigram index for `ILIKE '%text%'` searches). |
 | `auction_prices` | Realm and commodity prices per snapshot: `market_value`, `min_buyout`, `recent`, `historical`. |
 | `auction_prices_daily` | Rolled-up days: `samples`, `market_value_avg/min/max`, `min_buyout_min` (ignores 0 = no listing), `recent_avg`, `historical_avg`. |
+| `item_whitelist` | Item ids to keep when `TSM_USE_WHITELIST` is on (`item_id`, `note`, `added_at`); `item_whitelist_named` adds names. |
 | `region_prices` | Region prices: `market_value`, `historical`, `avg_sale_price`, `sale_rate`, `sold_per_day` (not rolled up). |
 | `latest_auction_prices`, `latest_region_prices` | Prices from the newest snapshot of each source, with names. |
 | `auction_prices_by_day` | One row per item per day across rolled-up and recent data, with names. |

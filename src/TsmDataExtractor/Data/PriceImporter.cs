@@ -11,9 +11,12 @@ public enum ImportOutcome
     Empty
 }
 
-public sealed record ImportResult(ImportOutcome Outcome, DataSource Source, DateTimeOffset? UpdatedAt, int RowCount);
+/// <summary>RowCount is the number of rows in the file; StoredCount the number stored after whitelist filtering.</summary>
+public sealed record ImportResult(
+    ImportOutcome Outcome, DataSource Source, DateTimeOffset? UpdatedAt, int RowCount, int StoredCount, bool WhitelistApplied);
 
-public sealed class PriceImporter(NpgsqlDataSource database)
+/// <param name="useWhitelist">Only store item prices whose id is in item_whitelist.</param>
+public sealed class PriceImporter(NpgsqlDataSource database, bool useWhitelist = false)
 {
     public static void Migrate(string connectionString)
     {
@@ -26,18 +29,25 @@ public sealed class PriceImporter(NpgsqlDataSource database)
     {
         if (file.UpdatedAt is not { } updatedAt)
         {
-            return new ImportResult(ImportOutcome.Empty, source, null, 0);
+            return new ImportResult(ImportOutcome.Empty, source, null, 0, 0, false);
         }
 
         await using var connection = await database.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var applyWhitelist = useWhitelist && source.EntityType == EntityType.Item;
+        if (applyWhitelist && !await HasWhitelistedItemsAsync(connection, cancellationToken))
+        {
+            throw new InvalidOperationException(
+                "The whitelist is enabled but item_whitelist is empty; add item ids or disable TSM_USE_WHITELIST.");
+        }
 
         var dataSourceId = await UpsertDataSourceAsync(connection, source, cancellationToken);
         var snapshotId = await InsertSnapshotAsync(connection, dataSourceId, updatedAt, file.Rows.Count, origin, cancellationToken);
         if (snapshotId is null)
         {
             await transaction.RollbackAsync(cancellationToken);
-            return new ImportResult(ImportOutcome.AlreadyImported, source, updatedAt, file.Rows.Count);
+            return new ImportResult(ImportOutcome.AlreadyImported, source, updatedAt, file.Rows.Count, 0, applyWhitelist);
         }
 
         await StageRowsAsync(connection, file.Rows, cancellationToken);
@@ -51,6 +61,13 @@ public sealed class PriceImporter(NpgsqlDataSource database)
             ("game_type", source.GameType),
             ("entity_type", ToDb(source.EntityType)));
 
+        if (applyWhitelist)
+        {
+            await ExecuteAsync(connection, """
+                DELETE FROM staging s WHERE NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id = s.entity_id)
+                """, cancellationToken);
+        }
+
         var insertPrices = file.Format == PriceFileFormat.Auction
             ? """
               INSERT INTO auction_prices (snapshot_id, entity_id, market_value, min_buyout, recent, historical)
@@ -60,10 +77,14 @@ public sealed class PriceImporter(NpgsqlDataSource database)
               INSERT INTO region_prices (snapshot_id, entity_id, market_value, historical, avg_sale_price, sale_rate, sold_per_day)
               SELECT @snapshot_id, entity_id, market_value, historical, avg_sale_price, sale_rate, sold_per_day FROM staging
               """;
-        await ExecuteAsync(connection, insertPrices, cancellationToken, ("snapshot_id", snapshotId.Value));
+        var stored = await ExecuteAsync(connection, insertPrices, cancellationToken, ("snapshot_id", snapshotId.Value));
+        await ExecuteAsync(connection, """
+            UPDATE snapshots SET row_count = @row_count, whitelist_applied = @whitelist_applied WHERE id = @snapshot_id
+            """, cancellationToken,
+            ("row_count", stored), ("whitelist_applied", applyWhitelist), ("snapshot_id", snapshotId.Value));
 
         await transaction.CommitAsync(cancellationToken);
-        return new ImportResult(ImportOutcome.Imported, source, updatedAt, file.Rows.Count);
+        return new ImportResult(ImportOutcome.Imported, source, updatedAt, file.Rows.Count, stored, applyWhitelist);
     }
 
     /// <summary>
@@ -184,7 +205,13 @@ public sealed class PriceImporter(NpgsqlDataSource database)
     private static Task WriteNullableAsync(NpgsqlBinaryImporter writer, string? value, NpgsqlDbType type, CancellationToken cancellationToken) =>
         value is not null ? writer.WriteAsync(value, type, cancellationToken) : writer.WriteNullAsync(cancellationToken);
 
-    private static async Task ExecuteAsync(
+    private static async Task<bool> HasWhitelistedItemsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM item_whitelist)", connection);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task<int> ExecuteAsync(
         NpgsqlConnection connection, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
     {
         await using var command = new NpgsqlCommand(sql, connection);
@@ -193,7 +220,7 @@ public sealed class PriceImporter(NpgsqlDataSource database)
             command.Parameters.AddWithValue(name, value);
         }
 
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static string ToDb(EntityType entityType) => entityType.ToString().ToLowerInvariant();
