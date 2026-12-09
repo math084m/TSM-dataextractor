@@ -1,0 +1,200 @@
+using NpgsqlTypes;
+using Npgsql;
+using TsmDataExtractor.Csv;
+
+namespace TsmDataExtractor.Data;
+
+public enum ImportOutcome
+{
+    Imported,
+    AlreadyImported,
+    Empty
+}
+
+public sealed record ImportResult(ImportOutcome Outcome, DataSource Source, DateTimeOffset? UpdatedAt, int RowCount);
+
+public sealed class PriceImporter(NpgsqlDataSource database)
+{
+    public static void Migrate(string connectionString)
+    {
+        var migrationsPath = Path.Combine(AppContext.BaseDirectory, "Migrations");
+        Migr8.Database.Migrate(connectionString, Migr8.Migrations.FromFilesIn(migrationsPath));
+    }
+
+    /// <summary>Imports one file as a snapshot. A file whose scan time was already imported is skipped.</summary>
+    public async Task<ImportResult> ImportAsync(DataSource source, PriceFile file, string origin, CancellationToken cancellationToken = default)
+    {
+        if (file.UpdatedAt is not { } updatedAt)
+        {
+            return new ImportResult(ImportOutcome.Empty, source, null, 0);
+        }
+
+        await using var connection = await database.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var dataSourceId = await UpsertDataSourceAsync(connection, source, cancellationToken);
+        var snapshotId = await InsertSnapshotAsync(connection, dataSourceId, updatedAt, file.Rows.Count, origin, cancellationToken);
+        if (snapshotId is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return new ImportResult(ImportOutcome.AlreadyImported, source, updatedAt, file.Rows.Count);
+        }
+
+        await StageRowsAsync(connection, file.Rows, cancellationToken);
+        await ExecuteAsync(connection, """
+            INSERT INTO entities (game_type, entity_type, entity_id, name)
+            SELECT @game_type, @entity_type, entity_id, name FROM staging
+            ON CONFLICT (game_type, entity_type, entity_id) DO UPDATE
+                SET name = EXCLUDED.name
+                WHERE EXCLUDED.name IS NOT NULL AND EXCLUDED.name IS DISTINCT FROM entities.name
+            """, cancellationToken,
+            ("game_type", source.GameType),
+            ("entity_type", ToDb(source.EntityType)));
+
+        var insertPrices = file.Format == PriceFileFormat.Auction
+            ? """
+              INSERT INTO auction_prices (snapshot_id, entity_id, market_value, min_buyout, recent, historical)
+              SELECT @snapshot_id, entity_id, market_value, min_buyout, recent, historical FROM staging
+              """
+            : """
+              INSERT INTO region_prices (snapshot_id, entity_id, market_value, historical, avg_sale_price, sale_rate, sold_per_day)
+              SELECT @snapshot_id, entity_id, market_value, historical, avg_sale_price, sale_rate, sold_per_day FROM staging
+              """;
+        await ExecuteAsync(connection, insertPrices, cancellationToken, ("snapshot_id", snapshotId.Value));
+
+        await transaction.CommitAsync(cancellationToken);
+        return new ImportResult(ImportOutcome.Imported, source, updatedAt, file.Rows.Count);
+    }
+
+    /// <summary>
+    /// Rolls realm/commodity snapshots from UTC days before <paramref name="cutoffDay"/> into
+    /// auction_prices_daily and deletes them. Returns the number of snapshots rolled up.
+    /// </summary>
+    public async Task<int> RollUpAsync(DateOnly cutoffDay, CancellationToken cancellationToken = default)
+    {
+        const string Expired = """
+            SELECT s.id FROM snapshots s
+            JOIN data_sources ds ON ds.id = s.data_source_id
+            WHERE ds.scope <> 'region' AND s.updated_at < @cutoff
+            """;
+        var cutoff = cutoffDay.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+
+        await using var connection = await database.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await ExecuteAsync(connection, $"""
+            INSERT INTO auction_prices_daily AS d (
+                data_source_id, entity_id, day, samples,
+                market_value_avg, market_value_min, market_value_max, min_buyout_min, recent_avg, historical_avg)
+            SELECT s.data_source_id, p.entity_id, (s.updated_at AT TIME ZONE 'UTC')::date, count(*)::integer,
+                   round(avg(p.market_value))::bigint, min(p.market_value), max(p.market_value),
+                   min(NULLIF(p.min_buyout, 0)), round(avg(p.recent))::bigint, round(avg(p.historical))::bigint
+            FROM snapshots s
+            JOIN auction_prices p ON p.snapshot_id = s.id
+            WHERE s.id IN ({Expired})
+            GROUP BY s.data_source_id, p.entity_id, (s.updated_at AT TIME ZONE 'UTC')::date
+            ON CONFLICT (data_source_id, entity_id, day) DO UPDATE SET
+                samples = d.samples + EXCLUDED.samples,
+                market_value_avg = merge_avg(d.market_value_avg, d.samples, EXCLUDED.market_value_avg, EXCLUDED.samples),
+                market_value_min = LEAST(d.market_value_min, EXCLUDED.market_value_min),
+                market_value_max = GREATEST(d.market_value_max, EXCLUDED.market_value_max),
+                min_buyout_min = LEAST(d.min_buyout_min, EXCLUDED.min_buyout_min),
+                recent_avg = merge_avg(d.recent_avg, d.samples, EXCLUDED.recent_avg, EXCLUDED.samples),
+                historical_avg = merge_avg(d.historical_avg, d.samples, EXCLUDED.historical_avg, EXCLUDED.samples)
+            """, cancellationToken, ("cutoff", cutoff));
+
+        await using var delete = new NpgsqlCommand($"DELETE FROM snapshots WHERE id IN ({Expired})", connection);
+        delete.Parameters.AddWithValue("cutoff", cutoff);
+        var deleted = await delete.ExecuteNonQueryAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+        return deleted;
+    }
+
+    private static async Task<int> UpsertDataSourceAsync(NpgsqlConnection connection, DataSource source, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO data_sources (game_type, region, realm, scope, entity_type)
+            VALUES (@game_type, @region, @realm, @scope, @entity_type)
+            ON CONFLICT ON CONSTRAINT uq_data_sources DO UPDATE SET game_type = EXCLUDED.game_type
+            RETURNING id
+            """, connection);
+        command.Parameters.AddWithValue("game_type", source.GameType);
+        command.Parameters.AddWithValue("region", source.Region);
+        command.Parameters.AddWithValue("realm", NpgsqlDbType.Text, (object?)source.Realm ?? DBNull.Value);
+        command.Parameters.AddWithValue("scope", source.Scope.ToString().ToLowerInvariant());
+        command.Parameters.AddWithValue("entity_type", ToDb(source.EntityType));
+        return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task<int?> InsertSnapshotAsync(
+        NpgsqlConnection connection, int dataSourceId, DateTimeOffset updatedAt, int rowCount, string origin, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO snapshots (data_source_id, updated_at, row_count, origin)
+            VALUES (@data_source_id, @updated_at, @row_count, @origin)
+            ON CONFLICT ON CONSTRAINT uq_snapshots DO NOTHING
+            RETURNING id
+            """, connection);
+        command.Parameters.AddWithValue("data_source_id", dataSourceId);
+        command.Parameters.AddWithValue("updated_at", updatedAt.UtcDateTime);
+        command.Parameters.AddWithValue("row_count", rowCount);
+        command.Parameters.AddWithValue("origin", origin);
+        return await command.ExecuteScalarAsync(cancellationToken) as int?;
+    }
+
+    private static async Task StageRowsAsync(NpgsqlConnection connection, IReadOnlyList<PriceRow> rows, CancellationToken cancellationToken)
+    {
+        await ExecuteAsync(connection, """
+            CREATE TEMP TABLE staging (
+                entity_id integer NOT NULL,
+                name text,
+                market_value bigint,
+                min_buyout bigint,
+                recent bigint,
+                historical bigint,
+                avg_sale_price bigint,
+                sale_rate numeric,
+                sold_per_day numeric
+            ) ON COMMIT DROP
+            """, cancellationToken);
+
+        await using var writer = await connection.BeginBinaryImportAsync(
+            "COPY staging (entity_id, name, market_value, min_buyout, recent, historical, avg_sale_price, sale_rate, sold_per_day) FROM STDIN (FORMAT BINARY)",
+            cancellationToken);
+        foreach (var row in rows)
+        {
+            await writer.StartRowAsync(cancellationToken);
+            await writer.WriteAsync(row.EntityId, NpgsqlDbType.Integer, cancellationToken);
+            await WriteNullableAsync(writer, row.Name, NpgsqlDbType.Text, cancellationToken);
+            await WriteNullableAsync(writer, row.MarketValue, NpgsqlDbType.Bigint, cancellationToken);
+            await WriteNullableAsync(writer, row.MinBuyout, NpgsqlDbType.Bigint, cancellationToken);
+            await WriteNullableAsync(writer, row.Recent, NpgsqlDbType.Bigint, cancellationToken);
+            await WriteNullableAsync(writer, row.Historical, NpgsqlDbType.Bigint, cancellationToken);
+            await WriteNullableAsync(writer, row.AvgSalePrice, NpgsqlDbType.Bigint, cancellationToken);
+            await WriteNullableAsync(writer, row.SaleRate, NpgsqlDbType.Numeric, cancellationToken);
+            await WriteNullableAsync(writer, row.SoldPerDay, NpgsqlDbType.Numeric, cancellationToken);
+        }
+
+        await writer.CompleteAsync(cancellationToken);
+    }
+
+    private static Task WriteNullableAsync<T>(NpgsqlBinaryImporter writer, T? value, NpgsqlDbType type, CancellationToken cancellationToken) where T : struct =>
+        value is { } v ? writer.WriteAsync(v, type, cancellationToken) : writer.WriteNullAsync(cancellationToken);
+
+    private static Task WriteNullableAsync(NpgsqlBinaryImporter writer, string? value, NpgsqlDbType type, CancellationToken cancellationToken) =>
+        value is not null ? writer.WriteAsync(value, type, cancellationToken) : writer.WriteNullAsync(cancellationToken);
+
+    private static async Task ExecuteAsync(
+        NpgsqlConnection connection, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string ToDb(EntityType entityType) => entityType.ToString().ToLowerInvariant();
+}
