@@ -57,7 +57,7 @@ function itemName(item) {
 }
 
 function unitValue(item) {
-  const price = priceFor(item)?.marketValue;
+  const price = priceFor(item)?.marketValue ?? item.marketValue;
   return price > 0 ? price : null;
 }
 
@@ -642,7 +642,8 @@ function timeChart({ series = [], markers = [], bars = null, format, height = 18
   for (let index = 0; index <= 3; index++) {
     const time = t0 + (t1 - t0) * index / 3;
     const text = svgNode("text", { x: x(time), y: height - 5, class: "axis", "text-anchor": index === 0 ? "start" : index === 3 ? "end" : "middle" });
-    text.textContent = shortDate(time);
+    text.textContent = t1 - t0 < 4 * 86400000
+      ? new Date(time).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : shortDate(time);
     svg.append(text);
   }
   if (bars) {
@@ -771,7 +772,8 @@ function renderTracked() {
   for (const entry of rows) {
     const row = node("tr");
     const name = node("td");
-    name.append(itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name }));
+    name.append(itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
+      marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined }));
     const remove = node("button", "icon-button lot-delete", "\u00d7");
     remove.type = "button";
     remove.title = "Stop tracking";
