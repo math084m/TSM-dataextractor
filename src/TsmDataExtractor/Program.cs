@@ -7,7 +7,7 @@ string[] DefaultSourceUrls =
     "https://public-data.tradeskillmaster.com/forever/eu/realm/normal-alliance/items.csv",
     "https://public-data.tradeskillmaster.com/forever/eu/region/items.csv"
 ];
-const int DefaultRetentionDays = 14;
+const int DefaultRetentionDays = 30;
 const string DefaultConnectionString = "Host=localhost;Port=5432;Database=tsm;Username=tsm;Password=tsm-local";
 const string DefaultLedgerConnectionString = "Host=localhost;Port=5432;Database=tsm_ledger;Username=tsm;Password=tsm-local";
 var DefaultLedgerFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "TSM_Ledger_Forever");

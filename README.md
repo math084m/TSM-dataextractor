@@ -31,7 +31,7 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 | Setting (repo → Settings → Secrets and variables → Actions) | Kind | Default | Purpose |
 | --- | --- | --- | --- |
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
-| `TSM_RETENTION_DAYS` | variable | `14` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
+| `TSM_RETENTION_DAYS` | variable | `30` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
 | `TSM_USE_WHITELIST` | variable | `false` | `true` = only store data for item ids in `item_whitelist`. |
 
 GitHub may delay scheduled runs at busy times, and disables schedules in public repositories after 60 days without repository activity.
@@ -48,10 +48,10 @@ and compute scales to zero when idle, which is fine for a job that runs every 2 
    `gh secret set TSM_CONNECTION_STRING` and paste the `DATABASE_URL_UNPOOLED` value.
 3. Run the workflow once manually. Migrations create the schema automatically.
 
-Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. With the default 14-day retention, detail stays at about
-1.3M rows (~180 MB). Rolled-up daily rows add about 1 MB a day (~375 MB a year), so 1 GB lasts roughly two years.
-The region file adds about 1 MB a day (one snapshot per day, never rolled up) and `auction_price_profile` stays below ~50 MB
-(at most 84 rows per item). Lower `TSM_RETENTION_DAYS` or enable the whitelist to stretch storage further; with a small whitelist,
+Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. With the default 30-day retention, detail stays at about
+2.8M rows (~375 MB). Rolled-up daily rows add about 1 MB a day and the region file another ~1 MB a day (one snapshot
+per day, never rolled up); `auction_price_profile` stays below ~50 MB (at most 84 rows per item). Without a whitelist,
+1 GB lasts roughly 9 months. Lower `TSM_RETENTION_DAYS` or enable the whitelist to stretch storage further; with a small whitelist,
 retention can safely be raised.
 
 ## Item whitelist
