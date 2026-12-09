@@ -140,6 +140,10 @@ app.MapPut("/api/soulbound", async (DashboardStore store, HttpContext context, C
     return Results.NoContent();
 });
 app.MapGet("/api/whitelist", (DashboardStore store, CancellationToken ct) => store.ReadWhitelistAsync(ct));
+app.MapGet("/api/items/untracked", async (DashboardStore store, string? search, int? page, CancellationToken ct) =>
+    search?.Length > 100 || page is < 1 or > 10000
+        ? Results.BadRequest(new { error = "Invalid search." })
+        : Results.Ok(await store.ReadUntrackedAsync(search, page ?? 1, ct)));
 app.MapPut("/api/whitelist/settings", async (DashboardStore store, HttpContext context, CancellationToken ct) =>
 {
     if (!context.Request.HasJsonContentType()) return Results.StatusCode(415);

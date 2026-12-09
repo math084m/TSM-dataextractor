@@ -5,7 +5,7 @@ const labels = { bags: "Bags", bank: "Bank", mail: "Mail", auctions: "Auctions" 
 const vaults = { bags: "Bags", bank: "Bank", mail: "Mail" };
 const symbols = { bags: "\u25a7", bank: "\u25c8", mail: "\u2709", auctions: "\u2696" };
 const kinds = { buy: "Purchase", sale: "Sale", expired: "Expired", cancelled: "Cancelled", income: "Income", expense: "Expense" };
-const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0 };
+const state = { data: null, prices: new Map(), character: "", location: "", mode: "items", page: 1, tab: "overview", pulseVersion: 0, tradeVersion: 0, trackedMode: "tracked", untrackedPage: 1, untrackedVersion: 0 };
 const number = value => new Intl.NumberFormat().format(value);
 const dateTime = value => new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const node = (tag, className, text) => {
@@ -435,7 +435,7 @@ function createTable(headers) {
   const head = node("thead");
   const row = node("tr");
   for (let index = 0; index < headers.length; index++) {
-    row.append(node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate/.test(headers[index]) ? "numeric" : "", headers[index]));
+    row.append(node("th", /Count|Bags|Bank|Mail|Auctions|Total|Market|Stock value|Amount|Quantity|Unit price|Cost|Unrealized|Qty|buyout|Sold|Sale rate|gold\/day/.test(headers[index]) ? "numeric" : "", headers[index]));
   }
   head.append(row);
   table.append(head, node("tbody"));
@@ -718,9 +718,28 @@ function renderTrack(item) {
   label.append(toggle, text);
   const error = node("p", "lot-error");
   error.setAttribute("role", "alert");
-  toggle.addEventListener("change", () => changeItem(item,
-    fetch(`/api/whitelist/items/${item.entityId}`, { method: toggle.checked ? "PUT" : "DELETE" }), error, section));
+  toggle.addEventListener("change", async () => {
+    if (!toggle.checked && !await confirmAction("Stop tracking this item?",
+      `${itemName(item)} will no longer get 2-hour realm price history. History already stored is kept, and the newest scan and region data still cover it.`,
+      "Stop tracking")) {
+      toggle.checked = true;
+      return;
+    }
+    changeItem(item, fetch(`/api/whitelist/items/${item.entityId}`, { method: toggle.checked ? "PUT" : "DELETE" }), error, section);
+  });
   section.replaceChildren(label, error);
+}
+
+// Styled confirmation on top of any open dialog. Resolves true only when the user confirms.
+function confirmAction(title, message, confirmLabel) {
+  const dialog = $("confirm-dialog");
+  $("confirm-title").textContent = title;
+  $("confirm-message").textContent = message;
+  $("confirm-ok").textContent = confirmLabel;
+  dialog.returnValue = "";
+  dialog.showModal();
+  $("confirm-cancel").focus();
+  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true }));
 }
 
 async function loadWhitelist() {
@@ -732,6 +751,55 @@ async function loadWhitelist() {
     $("tracked-count").textContent = "?";
   }
   renderTracked();
+  if (state.trackedMode === "untracked") loadUntracked();
+}
+
+function setTrackedMode(mode) {
+  state.trackedMode = mode;
+  state.untrackedPage = 1;
+  $("tracked-mode").classList.toggle("active", mode === "tracked");
+  $("untracked-mode").classList.toggle("active", mode === "untracked");
+  $("tracked-add").hidden = mode !== "tracked";
+  $("untracked-pagination").hidden = mode !== "untracked";
+  $("tracked-search").placeholder = mode === "tracked" ? "Search tracked items or notes..." : "Search all other items by name or ID...";
+  if (mode === "tracked") renderTracked();
+  else loadUntracked();
+}
+
+const amountCell = copper => { const cell = node("td", "numeric"); cell.append(money(copper)); return cell; };
+const salesCells = entry => [
+  node("td", "numeric quantity", entry.soldPerDay === null ? "\u2014" : number(Math.round(entry.soldPerDay * 10) / 10)),
+  node("td", "numeric", entry.saleRate === null ? "\u2014" : `${Math.round(entry.saleRate * 100)}%`)];
+const marketItemCell = entry => itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
+  marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined });
+
+async function loadUntracked() {
+  const version = ++state.untrackedVersion;
+  $("untracked-prev").disabled = $("untracked-next").disabled = true;
+  try {
+    const data = await request(`/api/items/untracked?page=${state.untrackedPage}&search=${encodeURIComponent($("tracked-search").value.trim().slice(0, 100))}`);
+    if (version !== state.untrackedVersion || state.trackedMode !== "untracked") return;
+    const pages = Math.max(1, Math.ceil(data.total / data.pageSize));
+    $("tracked-meta").textContent = `${number(data.total)} item${data.total === 1 ? "" : "s"} not tracked \u00b7 sorted by EU gold traded per day`;
+    $("untracked-page").textContent = `Page ${number(data.page)} of ${number(pages)}`;
+    $("untracked-prev").disabled = data.page <= 1;
+    $("untracked-next").disabled = data.page >= pages;
+    if (!data.items.length) { $("tracked-table").replaceChildren(empty("No matches", "Try another name or item ID.")); return; }
+    const table = createTable(["Item", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate", "EU gold/day"]);
+    for (const entry of data.items) {
+      const row = node("tr");
+      const name = node("td");
+      name.append(marketItemCell(entry));
+      row.append(name, amountCell(entry.realmMarketValue), amountCell(entry.realmMinBuyout), amountCell(entry.regionMarketValue),
+        ...salesCells(entry), amountCell(entry.goldPerDay || null));
+      table.tBodies[0].append(row);
+    }
+    $("tracked-table").replaceChildren(table);
+  } catch {
+    if (version !== state.untrackedVersion) return;
+    $("tracked-meta").textContent = "";
+    $("tracked-table").replaceChildren(empty("Items unavailable", "The price database could not be read. Refresh to retry."));
+  }
 }
 
 function renderTracked() {
@@ -755,9 +823,18 @@ function renderTracked() {
   label.append(toggle, text);
   const error = node("p", "lot-error");
   error.setAttribute("role", "alert");
-  toggle.addEventListener("change", () => changeWhitelist(fetch("/api/whitelist/settings", {
-    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: toggle.checked }) }), error, $("tracked-switch")));
+  toggle.addEventListener("change", async () => {
+    if (!toggle.checked && !await confirmAction("Turn whitelist filtering off?",
+      "From the next import, 2-hour realm price history is stored for every item again (about 375 MB per 30 days). This also applies to the shared price database.",
+      "Turn off")) {
+      toggle.checked = true;
+      return;
+    }
+    changeWhitelist(fetch("/api/whitelist/settings", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: toggle.checked }) }), error, $("tracked-switch"));
+  });
   $("tracked-switch").replaceChildren(label, error);
+  if (state.trackedMode === "untracked") return;
 
   const query = $("tracked-search").value.trim().toLowerCase();
   const rows = data.items.filter(entry => !query || `${entry.name || ""} ${entry.note || ""} ${entry.itemId}`.toLowerCase().includes(query));
@@ -767,23 +844,13 @@ function renderTracked() {
       : empty("No tracked items", "Add an item ID above, or use Track price history in an item breakdown."));
     return;
   }
-  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate", ""]);
-  const amount = copper => { const cell = node("td", "numeric"); cell.append(money(copper)); return cell; };
+  const table = createTable(["Item", "Note", "Realm market", "Realm min buyout", "Region market", "Sold/day", "Sale rate"]);
   for (const entry of rows) {
     const row = node("tr");
     const name = node("td");
-    name.append(itemCell({ itemString: `i:${entry.itemId}`, entityType: "item", entityId: entry.itemId, name: entry.name,
-      marketValue: entry.realmMarketValue ?? entry.regionMarketValue ?? undefined }));
-    const remove = node("button", "icon-button lot-delete", "\u00d7");
-    remove.type = "button";
-    remove.title = "Stop tracking";
-    remove.setAttribute("aria-label", `Stop tracking ${entry.name || entry.itemId}`);
-    remove.addEventListener("click", () => changeWhitelist(fetch(`/api/whitelist/items/${entry.itemId}`, { method: "DELETE" }), $("tracked-error"), $("tracked-table")));
-    const actions = node("td", "numeric");
-    actions.append(remove);
-    row.append(name, node("td", "lot-note", entry.note || ""), amount(entry.realmMarketValue), amount(entry.realmMinBuyout), amount(entry.regionMarketValue),
-      node("td", "numeric quantity", entry.soldPerDay === null ? "\u2014" : number(Math.round(entry.soldPerDay * 10) / 10)),
-      node("td", "numeric", entry.saleRate === null ? "\u2014" : `${Math.round(entry.saleRate * 100)}%`), actions);
+    name.append(marketItemCell(entry));
+    row.append(name, node("td", "lot-note", entry.note || ""), amountCell(entry.realmMarketValue), amountCell(entry.realmMinBuyout),
+      amountCell(entry.regionMarketValue), ...salesCells(entry));
     table.tBodies[0].append(row);
   }
   $("tracked-table").replaceChildren(table);
@@ -1057,7 +1124,16 @@ $("character").addEventListener("change", () => {
   if (state.tab === "trading") loadTrades();
 });
 $("search").addEventListener("input", renderInventory);
-$("tracked-search").addEventListener("input", renderTracked);
+let untrackedSearchTimer;
+$("tracked-search").addEventListener("input", () => {
+  if (state.trackedMode === "tracked") { renderTracked(); return; }
+  clearTimeout(untrackedSearchTimer);
+  untrackedSearchTimer = setTimeout(() => { state.untrackedPage = 1; loadUntracked(); }, 300);
+});
+$("tracked-mode").addEventListener("click", () => setTrackedMode("tracked"));
+$("untracked-mode").addEventListener("click", () => setTrackedMode("untracked"));
+$("untracked-prev").addEventListener("click", () => { state.untrackedPage = Math.max(1, state.untrackedPage - 1); loadUntracked(); });
+$("untracked-next").addEventListener("click", () => { state.untrackedPage++; loadUntracked(); });
 $("tracked-add").addEventListener("submit", async event => {
   event.preventDefault();
   const itemId = Number($("tracked-id").value);

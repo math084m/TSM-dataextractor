@@ -152,6 +152,10 @@ public class DashboardTests
 
         Assert.False(await store.AddWhitelistItemAsync(regionOnly + 2_000_000, null, ct));
         Assert.True(await store.AddWhitelistItemAsync(regionOnly, "test note", ct));
+        var untracked = await store.ReadUntrackedAsync("", 1, ct);
+        Assert.Equal((1L, onRealm, 1998L), (untracked.Total, Assert.Single(untracked.Items).ItemId, untracked.Items[0].GoldPerDay));
+        Assert.Equal(0L, (await store.ReadUntrackedAsync("Region", 1, ct)).Total);
+        Assert.Equal(1L, (await store.ReadUntrackedAsync("realm_", 1, ct)).Total + (await store.ReadUntrackedAsync(onRealm.ToString(), 1, ct)).Total);
         Assert.True((await store.ReadAsync(ct)).Prices.Single(p => p.EntityId == regionOnly).Whitelisted);
         var tracked = Assert.Single((await store.ReadWhitelistAsync(ct)).Items, i => i.ItemId == regionOnly);
         Assert.Equal(("Region Item", "test note", 700L, 4.5m, (long?)null), (tracked.Name, tracked.Note, tracked.RegionMarketValue, tracked.SoldPerDay, tracked.RealmMarketValue));

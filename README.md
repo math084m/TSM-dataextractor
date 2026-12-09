@@ -205,8 +205,10 @@ watcher. Writes require a same-origin request from the app itself. No Docker or 
   (TSM doesn't save your listing price, post time, or per-auction expiry), plus cache status per character.
 - **Trading ledger:** purchases, sales, expired/cancelled auctions, other income/expenses; character, event and date
   filters; paginated records and totals over the entire selected range. Cash flow is not realized profit.
-- **Tracked items:** the item whitelist with current realm/region prices and EU sales per day, the whitelist filtering
-  switch, and add/remove. See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
+- **Tracked items:** the whitelist filtering switch (turning it off asks for confirmation), the tracked items with current
+  realm/region prices and EU sales per day, and add by item ID. **Not tracked** lists every other item in the latest realm scan
+  or region data, searchable and sorted by EU gold traded per day, to find items worth tracking. Stop tracking from the item
+  breakdown (asks for confirmation). See [Item whitelist](#item-whitelist). The switch and list live in the shared price database,
   so they also apply to anyone else using it.
 
 Clicking an item opens its breakdown with a **price history** chart (7 days, 30 days or all): realm market value and

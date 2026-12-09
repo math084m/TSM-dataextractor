@@ -11,6 +11,9 @@ public sealed record ItemPrice(string EntityType, long EntityId, string? Name, l
 public sealed record WhitelistItem(int ItemId, string? Name, string? Note, DateTime AddedAt, long? RealmMarketValue, long? RealmMinBuyout,
     long? RegionMarketValue, decimal? SoldPerDay, decimal? SaleRate);
 public sealed record WhitelistData(bool Enabled, DateTime UpdatedAt, IReadOnlyList<WhitelistItem> Items);
+public sealed record MarketItem(int ItemId, string? Name, long? RealmMarketValue, long? RealmMinBuyout, long? RegionMarketValue,
+    decimal? SoldPerDay, decimal? SaleRate, long GoldPerDay);
+public sealed record MarketItemPage(int Page, int PageSize, long Total, IReadOnlyList<MarketItem> Items);
 public sealed record PricePoint(DateTime At, long? MarketValue, long? MinBuyout);
 public sealed record RegionPoint(DateTime At, long? MarketValue, long? AvgSalePrice, decimal? SoldPerDay, decimal? SaleRate);
 public sealed record TradePoint(DateTime At, string Kind, long Quantity, long UnitPrice);
@@ -428,6 +431,51 @@ public sealed class DashboardStore : IAsyncDisposable
         }
 
         return new ItemHistory(itemId, scans, days, regionPoints, trades, true);
+    }
+
+    /// <summary>
+    /// Items in the current realm scan or region data that aren't tracked, by EU gold traded per day
+    /// (sold per day × average sale price). Search matches name or exact item id.
+    /// </summary>
+    public async Task<MarketItemPage> ReadUntrackedAsync(string? search, int page, CancellationToken ct)
+    {
+        const int PageSize = 50;
+        search = search?.Trim() ?? "";
+        await using var connection = await prices.OpenConnectionAsync(ct);
+        await using var command = Scoped(connection, """
+            WITH items AS (
+                SELECT e.entity_id, e.name, NULLIF(p.market_value,0) AS realm_market, NULLIF(p.min_buyout,0) AS realm_min,
+                       NULLIF(r.market_value,0) AS region_market, r.sold_per_day, r.sale_rate,
+                       round(coalesce(r.sold_per_day,0) * coalesce(NULLIF(r.avg_sale_price,0), r.market_value, 0))::bigint AS gold_per_day
+                FROM entities e
+                LEFT JOIN latest_auction_prices p ON p.game_type=e.game_type AND p.entity_type='item' AND p.entity_id=e.entity_id
+                    AND p.region=@region AND p.realm=@realm AND p.scope='realm'
+                LEFT JOIN latest_region_prices r ON r.game_type=e.game_type AND r.entity_type='item' AND r.entity_id=e.entity_id
+                    AND r.region=@region
+                WHERE e.game_type=@game AND e.entity_type='item'
+                  AND (p.entity_id IS NOT NULL OR r.entity_id IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM item_whitelist w WHERE w.item_id=e.entity_id)
+                  AND (@search='' OR e.name ILIKE '%' || @pattern || '%' ESCAPE '\' OR e.entity_id::text=@search)
+            )
+            SELECT entity_id, name, realm_market, realm_min, region_market, sold_per_day, sale_rate, gold_per_day, count(*) OVER ()
+            FROM items ORDER BY gold_per_day DESC, name, entity_id LIMIT @limit OFFSET @offset
+            """);
+        command.Parameters.AddWithValue("search", search);
+        command.Parameters.AddWithValue("pattern", search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_"));
+        command.Parameters.AddWithValue("limit", PageSize);
+        command.Parameters.AddWithValue("offset", (page - 1) * PageSize);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var items = new List<MarketItem>();
+        long total = 0;
+        while (await reader.ReadAsync(ct))
+        {
+            items.Add(new MarketItem(reader.GetInt32(0), NullableString(reader, 1), NullableLong(reader, 2), NullableLong(reader, 3),
+                NullableLong(reader, 4), reader.IsDBNull(5) ? null : reader.GetDecimal(5), reader.IsDBNull(6) ? null : reader.GetDecimal(6),
+                reader.GetInt64(7)));
+            total = reader.GetInt64(8);
+        }
+
+        return new MarketItemPage(page, PageSize, total, items);
     }
 
     /// <summary>Whitelist switch and tracked items with their current realm and region prices.</summary>
