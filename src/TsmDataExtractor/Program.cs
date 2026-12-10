@@ -20,6 +20,8 @@ var usage = $$"""
       tsm-extractor import [<file-or-url>...] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
                            [--use-whitelist true|false]
       tsm-extractor ledger [<folder-or-file>...] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
+      tsm-extractor auctions [--house <houseId>] [--game <gameType>] [--region <regionSlug>] [--realm <realmSlug>]
+                             [--use-whitelist true|false]
 
     Without inputs, import downloads the realm prices and the region sale rates:
       {{string.Join("\n      ", DefaultSourceUrls)}}
@@ -39,6 +41,11 @@ var usage = $$"""
     Rows already imported are skipped. --game/--region/--realm name the price data the ledger is joined to
     (default forever/eu/normal-alliance). The ledger database reads prices from the price database
     (--connection) via postgres_fdw; the price host must be reachable from the ledger database server.
+
+    auctions reads one WoW Forever auction house from the Blizzard Game Data API (BLIZZARD_CLIENT_ID and
+    BLIZZARD_CLIENT_SECRET from the environment or .env.local) into ah_item_stats in the price database:
+    listings, quantity, min/median unit price, depth and new/gone quantities per item. --house defaults to
+    $TSM_AH_HOUSE or {{AuctionTarget.DefaultHouseId}} (EU Normal Alliance); --game/--region/--realm label the TSM source it matches.
 
     Options:
       --connection <connectionString>  Price database: Npgsql string or postgresql:// URL. Defaults to
@@ -85,7 +92,7 @@ for (var i = 1; i < args.Length; i++)
     }
 }
 
-var unknown = options.Keys.Except(["connection", "ledger-connection", "game", "region", "realm", "retention-days", "use-whitelist"], StringComparer.OrdinalIgnoreCase).ToList();
+var unknown = options.Keys.Except(["connection", "ledger-connection", "game", "region", "realm", "retention-days", "use-whitelist", "house"], StringComparer.OrdinalIgnoreCase).ToList();
 if (unknown.Count > 0)
 {
     Console.Error.WriteLine($"Unknown option(s): {string.Join(", ", unknown.Select(o => "--" + o))}");
@@ -154,6 +161,9 @@ switch (command)
         PriceImporter.Migrate(connectionString);
         await RollUpAsync();
         return 0;
+
+    case "auctions":
+        return await ImportAuctionsAsync();
 
     case "ledger":
         if (inputs.Count == 0)
@@ -309,6 +319,53 @@ async Task<int> ImportLedgerAsync()
 
 static bool IsSavedVariables(string path) =>
     Path.GetFileName(path).Equals("TradeSkillMaster.lua", StringComparison.OrdinalIgnoreCase);
+
+async Task<int> ImportAuctionsAsync()
+{
+    string? Setting(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : localEnvironment.GetValueOrDefault(name);
+    var clientId = Setting("BLIZZARD_CLIENT_ID");
+    var clientSecret = Setting("BLIZZARD_CLIENT_SECRET");
+    if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+    {
+        Console.Error.WriteLine("BLIZZARD_CLIENT_ID and BLIZZARD_CLIENT_SECRET must be set (environment or .env.local).");
+        return 1;
+    }
+
+    var houseText = options.GetValueOrDefault("house") ?? Setting("TSM_AH_HOUSE") ?? AuctionTarget.DefaultHouseId.ToString();
+    if (!int.TryParse(houseText, out var houseId) || houseId <= 0)
+    {
+        Console.Error.WriteLine($"House must be a positive auction house id (got '{houseText}').");
+        return 1;
+    }
+
+    var target = new AuctionTarget(options.GetValueOrDefault("game") ?? "forever", options.GetValueOrDefault("region") ?? "eu",
+        options.GetValueOrDefault("realm") ?? "normal-alliance", houseId);
+    await DatabaseStartup.WaitUntilReadyAsync(connectionString);
+    PriceImporter.Migrate(connectionString);
+    await using var database = NpgsqlDataSource.Create(connectionString);
+    var importer = new AuctionImporter(database, useWhitelist);
+    using var http = BlizzardAuctionClient.CreateHttpClient();
+    var client = new BlizzardAuctionClient(http, clientId, clientSecret, target.Region);
+    var snapshot = await client.FetchAsync(houseId, await importer.ReadLatestAsync(target));
+    if (snapshot is null)
+    {
+        Console.WriteLine($"Auction house {houseId}: no newer snapshot.");
+    }
+    else
+    {
+        var result = await importer.ImportAsync(target, snapshot);
+        Console.WriteLine($"Auction house {houseId} snapshot {result.LastModified:u}: {result.Outcome}, {result.Listings} listing(s) " +
+                          $"of {result.Items} item(s) stored{(result.WhitelistApplied ? " (whitelist)" : "")}.");
+    }
+
+    if (retentionDays > 0)
+    {
+        var cutoffDay = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-retentionDays);
+        Console.WriteLine($"Deleted {await importer.PruneAsync(cutoffDay)} auction snapshot(s) from before {cutoffDay:yyyy-MM-dd}.");
+    }
+
+    return 0;
+}
 
 async Task RollUpAsync()
 {

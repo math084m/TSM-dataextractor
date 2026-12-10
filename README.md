@@ -26,7 +26,7 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 ## Scheduled import (GitHub Actions + Cloudflare)
 
 `.github/workflows/import-prices.yml` runs the import. It has no GitHub cron (GitHub never fired it); the Cloudflare
-Worker below starts it every two hours. It can also be started manually from the Actions tab.
+Worker below starts it every 30 minutes. It can also be started manually from the Actions tab.
 
 | Setting (repo → Settings → Secrets and variables → Actions) | Kind | Default | Purpose |
 | --- | --- | --- | --- |
@@ -36,8 +36,9 @@ Worker below starts it every two hours. It can also be started manually from the
 
 ### Scheduler (Cloudflare Workers, free)
 
-The Worker in `scheduler` dispatches the workflow on `main` every two hours at 00:00, 02:00, ..., 22:00 UTC
-(`0 */2 * * *`). Publishing `{ "body": { "action": "import-prices" } }`
+The Worker in `scheduler` dispatches the workflow on `main` every 30 minutes, at :00 and :30 UTC
+(`*/30 * * * *`). The poll checks for a newer snapshot; it does not change Blizzard's refresh interval.
+Publishing `{ "body": { "action": "import-prices" } }`
 to `trigger-queue` also dispatches an immediate run. GitHub runs importer on its free standard runner; database
 connection string stays in GitHub. No public Worker endpoint is needed.
 
@@ -61,7 +62,7 @@ connection string stays in GitHub. No public Worker endpoint is needed.
 ## Hosting (free): Neon
 
 [Neon](https://neon.tech)'s free plan (no credit card) includes 1 GB of storage per project. Postgres is reachable from anywhere over TLS,
-and compute scales to zero when idle, which is fine for a job that runs every 2 hours.
+and compute scales to zero when idle, which is fine for a job that runs every 30 minutes.
 
 1. Create a Neon project (pick an EU region, e.g. Frankfurt), or run `neon init` in the repo root. It writes `DATABASE_URL` and
    `DATABASE_URL_UNPOOLED` to the git-ignored `.env.local`.
@@ -101,6 +102,37 @@ which `latest_auction_prices` reads), and the daily region file. So current pric
 AH, and region sales show which items are worth tracking. Turning filtering on with an empty whitelist fails the import.
 It doesn't delete earlier data. `snapshots.whitelist_applied` shows which snapshots were filtered, and `snapshots.row_count`
 is the number of rows stored.
+
+## Auction house listings (Blizzard API)
+
+`auctions` reads one WoW Forever auction house from the Blizzard Game Data API and stores per-item supply next to the
+TSM data. It needs a free client from https://develop.battle.net (`BLIZZARD_CLIENT_ID`/`BLIZZARD_CLIENT_SECRET`, as
+repository secrets for the scheduled workflow, or in `.env.local` locally). The scheduled workflow runs it after the TSM
+import and skips it when the secrets are missing.
+
+```powershell
+dotnet run --project src/TsmDataExtractor -- auctions               # house 111 = EU Normal Alliance
+dotnet run --project src/TsmDataExtractor -- auctions --house 110   # another house (or TSM_AH_HOUSE)
+```
+
+Blizzard doesn't document the Forever routes (`/data/wow/ruleset/2/auctions/{houseId}` and `/commodities`, namespace
+`dynamic-forever-eu`), so they can change. House 111 was matched to `normal-alliance` by comparing its minimum prices
+with TSM's realm scan. Requests send `If-Modified-Since`, so an unchanged snapshot is skipped. Listings with
+`bonus_lists` (random-suffix variants) and bid-only listings are ignored. History follows the whitelist switch like
+TSM realm snapshots and is deleted after the retention period.
+
+Gilded uses Blizzard's lowest buyout for tracked items and trade signals when its snapshot is at least as recent as
+TSM's and covers the item. TSM fills the older history and provides a fallback when Blizzard is behind. Set
+`TSM_AH_HOUSE` in the dashboard environment or `.env.local` if the scheduled importer uses a different house.
+Blizzard adds listing depth and quantities, but does not report completed sales. TSM's market value and EU sale data
+still feed fair value and liquidity; disappeared Blizzard listings are not counted as sales.
+
+| Table | Contents |
+| --- | --- |
+| `ah_snapshots` | One row per house snapshot (`last_modified`), with `previous_last_modified` (what new/gone compare against), listing and item counts. |
+| `ah_item_stats` | Per item per snapshot: `listings`, `quantity`, `min_unit_price`, quantity-weighted `median_unit_price`, `depth_5/10/25` (units at most 5/10/25% above the minimum), `short_quantity`, `new_quantity`, `gone_quantity` and `gone_long_quantity` (vanished listings that previously had LONG/VERY_LONG time left; not confirmed sales). |
+| `ah_current_listings` | Listings of the newest snapshot per house, replaced on each import. |
+
 ## Schema
 
 | Table / view | Contents |

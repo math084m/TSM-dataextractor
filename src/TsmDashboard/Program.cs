@@ -7,10 +7,15 @@ builder.WebHost.ConfigureKestrel(options => options.ListenLocalhost(5080));
 var local = ConnectionStrings.ReadLocalEnvironment();
 string Connection(string key, string fallback) => ConnectionStrings.Normalize(
     Environment.GetEnvironmentVariable(key) ?? local.GetValueOrDefault(key) ?? fallback);
+var houseSetting = Environment.GetEnvironmentVariable("TSM_AH_HOUSE") ?? local.GetValueOrDefault("TSM_AH_HOUSE");
+var houseId = int.TryParse(houseSetting, out var configuredHouse) && configuredHouse > 0
+    ? configuredHouse
+    : AuctionTarget.DefaultHouseId;
 builder.Services.AddSingleton(new DashboardStore(
     Connection("TSM_CONNECTION_STRING", local.GetValueOrDefault("DATABASE_URL_UNPOOLED")
         ?? "Host=localhost;Database=tsm;Username=tsm;Password=tsm-local"),
-    Connection("TSM_LEDGER_CONNECTION_STRING", "Host=localhost;Database=tsm_ledger;Username=tsm;Password=tsm-local")));
+    Connection("TSM_LEDGER_CONNECTION_STRING", "Host=localhost;Database=tsm_ledger;Username=tsm;Password=tsm-local"),
+    houseId: houseId));
 builder.Services.AddHttpClient("item-icons", client => client.DefaultRequestHeaders.UserAgent.ParseAdd("Gilded/1.0"))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton(services => new ItemIconStore(

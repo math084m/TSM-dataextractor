@@ -1,5 +1,6 @@
 using System.Data;
 using Npgsql;
+using TsmDataExtractor.Data;
 
 namespace TsmDashboard;
 
@@ -67,15 +68,17 @@ public sealed class DashboardStore : IAsyncDisposable
     private readonly string game;
     private readonly string region;
     private readonly string realm;
+    private readonly int houseId;
 
     public DashboardStore(string priceConnection, string ledgerConnection,
-        string game = "forever", string region = "eu", string realm = "normal-alliance")
+        string game = "forever", string region = "eu", string realm = "normal-alliance", int houseId = AuctionTarget.DefaultHouseId)
     {
         prices = NpgsqlDataSource.Create(priceConnection);
         ledger = NpgsqlDataSource.Create(ledgerConnection);
         this.game = game;
         this.region = region;
         this.realm = realm;
+        this.houseId = houseId;
     }
 
     public async Task<DashboardData> ReadAsync(CancellationToken ct)
@@ -542,37 +545,20 @@ public sealed class DashboardStore : IAsyncDisposable
         return new MarketItemPage(page, PageSize, total, items);
     }
 
-    /// <summary>Last 7 days of realm scans plus the EU anchor for every tracked item, for <see cref="TradingEngine"/>.</summary>
+    /// <summary>
+    /// Last 7 days of realm scans plus the EU anchor for every tracked item, for <see cref="TradingEngine"/>.
+    /// </summary>
     public async Task<(IReadOnlyList<MarketSeries> Items, DateTime? ScannedAt)> ReadTradingSeriesAsync(CancellationToken ct)
     {
-        await using var connection = await prices.OpenConnectionAsync(ct);
-        var scans = new Dictionary<int, List<ScanPoint>>();
-        await using (var command = Scoped(connection, """
-            SELECT p.entity_id, s.updated_at, NULLIF(p.min_buyout,0), NULLIF(p.market_value,0)
-            FROM snapshots s
-            JOIN data_sources ds ON ds.id=s.data_source_id
-            JOIN auction_prices p ON p.snapshot_id=s.id
-            WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
-              AND s.updated_at >= now() - interval '7 days' AND p.entity_id IN (SELECT item_id FROM item_whitelist)
-            ORDER BY p.entity_id, s.updated_at
-            """))
-        await using (var reader = await command.ExecuteReaderAsync(ct))
-        {
-            while (await reader.ReadAsync(ct))
-            {
-                var id = reader.GetInt32(0);
-                if (!scans.TryGetValue(id, out var list)) scans[id] = list = [];
-                list.Add(new ScanPoint(reader.GetDateTime(1), NullableLong(reader, 2), NullableLong(reader, 3)));
-            }
-        }
-
-        var items = (await ReadWhitelistAsync(ct)).Items;
-        return ([.. items.Select(item => new MarketSeries(item.ItemId, item.Name, item.Note, scans.GetValueOrDefault(item.ItemId) ?? [],
-            item.RegionAvgSale, item.SoldPerDay, item.SaleRate))], items.Max(item => item.ScannedAt));
+        var (data, scans) = await ReadWhitelistCoreAsync(ct);
+        return ([.. data.Items.Select(item => new MarketSeries(item.ItemId, item.Name, item.Note, scans.GetValueOrDefault(item.ItemId) ?? [],
+            item.RegionAvgSale, item.SoldPerDay, item.SaleRate))], data.Items.Max(item => item.ScannedAt));
     }
 
     /// <summary>Whitelist switch and tracked items with their current realm and region prices.</summary>
-    public async Task<WhitelistData> ReadWhitelistAsync(CancellationToken ct)
+    public async Task<WhitelistData> ReadWhitelistAsync(CancellationToken ct) => (await ReadWhitelistCoreAsync(ct)).Data;
+
+    private async Task<(WhitelistData Data, Dictionary<int, List<ScanPoint>> Scans)> ReadWhitelistCoreAsync(CancellationToken ct)
     {
         await using var connection = await prices.OpenConnectionAsync(ct);
         bool enabled;
@@ -610,14 +596,14 @@ public sealed class DashboardStore : IAsyncDisposable
             }
         }
 
-        var trends = new Dictionary<int, List<ScanPoint>>();
+        var tsm = new Dictionary<int, List<ScanPoint>>();
         await using (var command = Scoped(connection, """
-            SELECT p.entity_id, s.updated_at, p.min_buyout
+            SELECT p.entity_id, s.updated_at, NULLIF(p.min_buyout,0), NULLIF(p.market_value,0)
             FROM snapshots s
             JOIN data_sources ds ON ds.id=s.data_source_id
             JOIN auction_prices p ON p.snapshot_id=s.id
             WHERE ds.game_type=@game AND ds.region=@region AND ds.realm=@realm AND ds.scope='realm' AND ds.entity_type='item'
-              AND s.updated_at >= now() - interval '51 hours' AND p.min_buyout > 0
+              AND s.updated_at >= now() - interval '7 days'
               AND p.entity_id IN (SELECT item_id FROM item_whitelist)
             ORDER BY p.entity_id, s.updated_at
             """))
@@ -626,14 +612,55 @@ public sealed class DashboardStore : IAsyncDisposable
             while (await reader.ReadAsync(ct))
             {
                 var id = reader.GetInt32(0);
-                if (!trends.TryGetValue(id, out var points)) trends[id] = points = [];
-                points.Add(new ScanPoint(reader.GetDateTime(1), reader.GetInt64(2), null));
+                if (!tsm.TryGetValue(id, out var points)) tsm[id] = points = [];
+                points.Add(new ScanPoint(reader.GetDateTime(1), NullableLong(reader, 2), NullableLong(reader, 3)));
             }
         }
 
+        foreach (var item in items)
+        {
+            if (item.ScannedAt is not { } at) continue;
+            if (!tsm.TryGetValue(item.ItemId, out var points)) tsm[item.ItemId] = points = [];
+            if (points.Count == 0 || points[^1].At < at)
+                points.Add(new ScanPoint(at, item.RealmMinBuyout, item.RealmMarketValue));
+        }
+
+        var snapshots = new Dictionary<DateTime, (DateTime At, DateTime FetchedAt, bool Whitelisted)>();
+        var blizzard = new List<AhPoint>();
+        try
+        {
+            await using var command = Scoped(connection, """
+                SELECT s.last_modified, s.fetched_at, s.whitelist_applied, a.item_id, a.min_unit_price
+                FROM ah_snapshots s
+                LEFT JOIN ah_item_stats a ON a.snapshot_id=s.id AND a.item_id IN (SELECT item_id FROM item_whitelist)
+                WHERE s.game_type=@game AND s.region=@region AND s.realm=@realm AND s.house_id=@house
+                  AND s.last_modified >= now() - interval '7 days'
+                """);
+            command.Parameters.AddWithValue("house", houseId);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var at = reader.GetDateTime(0);
+                snapshots.TryAdd(at, (at, reader.GetDateTime(1), reader.GetBoolean(2)));
+                if (!reader.IsDBNull(3)) blizzard.Add(new AhPoint(at, reader.GetInt32(3), NullableLong(reader, 4)));
+            }
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
+        {
+            // Older price databases continue to serve TSM until the extractor applies the auction schema.
+        }
+
+        var trends = RealmScans.Merge(items.Select(i => i.ItemId), tsm, snapshots.Values.ToArray(), blizzard,
+            items.ToDictionary(i => i.ItemId, i => i.AddedAt));
+        var trendCutoff = DateTime.UtcNow.AddHours(-51);
         items = items.Select(item =>
         {
-            if (!trends.TryGetValue(item.ItemId, out var points)) return item;
+            if (!trends.TryGetValue(item.ItemId, out var series)) return item;
+            var latest = series[^1];
+            if (snapshots.ContainsKey(latest.At) && (item.ScannedAt is null || latest.At >= item.ScannedAt))
+                item = item with { RealmMinBuyout = latest.MinBuyout, ScannedAt = latest.At };
+            var points = series.Where(p => p.MinBuyout > 0 && p.At >= trendCutoff).ToList();
+            if (points.Count == 0) return item;
             var shown = points.Where(p => p.At >= points[^1].At.AddHours(-48)).ToList();
             return item with
             {
@@ -641,7 +668,7 @@ public sealed class DashboardStore : IAsyncDisposable
                 Change24h = TradingEngine.Change(points, TimeSpan.FromHours(24)), TrendChange = TradingEngine.Change(points, TimeSpan.FromHours(48))
             };
         }).ToList();
-        return new WhitelistData(enabled, updatedAt, items);
+        return (new WhitelistData(enabled, updatedAt, items), trends);
     }
 
     /// <summary>Turns realm whitelist filtering on or off. Turning it on with no tracked items is refused.</summary>
