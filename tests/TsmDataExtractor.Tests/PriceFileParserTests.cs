@@ -75,11 +75,29 @@ public class ConnectionStringsTests
     }
 
     [Fact]
-    public void Leaves_npgsql_connection_string_unchanged()
+    public void Gives_npgsql_connection_strings_a_cold_start_timeout()
     {
         const string value = "Host=localhost;Database=tsm;Username=tsm;Password=x";
 
-        Assert.Equal(value, ConnectionStrings.Normalize(value));
+        var result = new Npgsql.NpgsqlConnectionStringBuilder(ConnectionStrings.Normalize(value));
+
+        Assert.Equal(60, result.Timeout);
+        result.Remove("Timeout");
+        Assert.Equal(value, result.ConnectionString);
+    }
+
+    [Theory]
+    [InlineData("postgresql://user:pass@localhost/db", 60)]
+    [InlineData("postgres://user:pass@localhost/db?connect_timeout=90", 90)]
+    [InlineData("postgresql://user:pass@localhost/db?sslmode=require&connect_timeout=0", 0)]
+    [InlineData("Host=localhost;Timeout=90", 90)]
+    [InlineData("Host=localhost;Timeout=15", 15)]
+    [InlineData("Host=localhost;Timeout=0", 0)]
+    public void Preserves_explicit_connection_timeouts_and_defaults_urls(string value, int expected)
+    {
+        var result = new Npgsql.NpgsqlConnectionStringBuilder(ConnectionStrings.Normalize(value));
+
+        Assert.Equal(expected, result.Timeout);
     }
 }
 

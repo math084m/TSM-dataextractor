@@ -132,6 +132,7 @@ switch (whitelistText?.Trim().ToLowerInvariant())
 switch (command)
 {
     case "migrate":
+        await DatabaseStartup.WaitUntilReadyAsync(connectionString);
         PriceImporter.Migrate(connectionString);
         Console.WriteLine("Database is up to date.");
         return 0;
@@ -142,12 +143,14 @@ switch (command)
             inputs.AddRange(DefaultSourceUrls);
         }
 
+        await DatabaseStartup.WaitUntilReadyAsync(connectionString);
         PriceImporter.Migrate(connectionString);
         var importExitCode = await ImportAllAsync();
         await RollUpAsync();
         return importExitCode;
 
     case "rollup":
+        await DatabaseStartup.WaitUntilReadyAsync(connectionString);
         PriceImporter.Migrate(connectionString);
         await RollUpAsync();
         return 0;
@@ -158,6 +161,7 @@ switch (command)
             inputs.Add(DefaultLedgerFolder);
         }
 
+        await DatabaseStartup.WaitUntilReadyAsync(ledgerConnectionString);
         LedgerImporter.Migrate(ledgerConnectionString);
         return await ImportLedgerAsync();
 

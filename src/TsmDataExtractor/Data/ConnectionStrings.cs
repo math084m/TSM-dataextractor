@@ -1,3 +1,4 @@
+using System.Globalization;
 using Npgsql;
 
 namespace TsmDataExtractor.Data;
@@ -55,7 +56,13 @@ public static class ConnectionStrings
     {
         if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("postgres" or "postgresql"))
         {
-            return value;
+            var settings = new NpgsqlConnectionStringBuilder(value);
+            if (!settings.ShouldSerialize("Timeout"))
+            {
+                settings.Timeout = 60;
+            }
+
+            return settings.ConnectionString;
         }
 
         var credentials = uri.UserInfo.Split(':', 2);
@@ -66,6 +73,7 @@ public static class ConnectionStrings
             Username = Uri.UnescapeDataString(credentials[0]),
             Password = credentials.Length == 2 ? Uri.UnescapeDataString(credentials[1]) : null,
             Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+            Timeout = 60,
         };
 
         foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
@@ -80,6 +88,9 @@ public static class ConnectionStrings
                     break;
                 case "channel_binding":
                     builder.ChannelBinding = Enum.Parse<ChannelBinding>(val, ignoreCase: true);
+                    break;
+                case "connect_timeout":
+                    builder.Timeout = int.Parse(val, CultureInfo.InvariantCulture);
                     break;
             }
         }

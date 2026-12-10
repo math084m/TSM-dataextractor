@@ -70,6 +70,13 @@ and compute scales to zero when idle, which is fine for a job that runs every 2 
    `gh secret set TSM_CONNECTION_STRING` and paste the `DATABASE_URL_UNPOOLED` value.
 3. Run the workflow once manually. Migrations create the schema automatically.
 
+Connections default to a 60-second timeout to allow for hosted database wake-up. Override it with `Timeout=90`
+in an Npgsql string or `connect_timeout=90` in a PostgreSQL URL. Before migrations, the CLI checks connectivity
+and retries transient connection failures up to three total attempts, waiting 5 then 10 seconds between attempts.
+Authentication/configuration errors fail immediately; migrations and imports themselves are not retried.
+If connection timeouts persist, check the Neon endpoint's status and network reachability from the Actions runner;
+a connection timeout happens before migration SQL runs, so increasing `Command Timeout` will not fix it.
+
 Measured size: one snapshot ≈ 7,700 rows × ~135 bytes, including indexes. With the default 30-day retention, detail stays at about
 2.8M rows (~375 MB). Rolled-up daily rows add about 1 MB a day and the region file ~1 MB a day (one snapshot
 per day, deleted after the retention period); `auction_price_profile` stays below ~50 MB (at most 84 rows per item). Without a whitelist,
