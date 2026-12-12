@@ -1,7 +1,7 @@
 name: Import TSM prices
 
 on:
-  # Started every 30 minutes by the Cloudflare Worker in scheduler/ (GitHub's own cron proved unreliable).
+  # Started every two hours by the Cloudflare Worker in scheduler/ (GitHub's own cron proved unreliable).
   workflow_dispatch:
 
 concurrency:
@@ -35,9 +35,9 @@ jobs:
           fi
           dotnet run --project src/TsmDataExtractor --configuration Release -- import
 
-      # Blizzard auction house snapshot (listing depth/supply). Runs even if the TSM import failed.
+      # When enabled, import Blizzard listings even if the TSM import failed.
       - name: Import auction house listings
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && vars.TSM_IMPORT_BLIZZARD == 'true' }}
         env:
           TSM_CONNECTION_STRING: ${{ secrets.TSM_CONNECTION_STRING }}
           TSM_RETENTION_DAYS: ${{ vars.TSM_RETENTION_DAYS || '30' }}

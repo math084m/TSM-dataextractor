@@ -26,18 +26,19 @@ Connection string (Npgsql format or `postgresql://` URL): `--connection`, else `
 ## Scheduled import (GitHub Actions + Cloudflare)
 
 `.github/workflows/import-prices.yml` runs the import. It has no GitHub cron (GitHub never fired it); the Cloudflare
-Worker below starts it every 30 minutes. It can also be started manually from the Actions tab.
+Worker below starts it every two hours. It can also be started manually from the Actions tab.
 
 | Setting (repo → Settings → Secrets and variables → Actions) | Kind | Default | Purpose |
 | --- | --- | --- | --- |
 | `TSM_CONNECTION_STRING` | secret | — (required) | Npgsql connection string of the hosted database. |
 | `TSM_RETENTION_DAYS` | variable | `30` | Days of full 2-hour detail to keep before rolling up to daily rows (`0` = keep everything). |
 | `TSM_USE_WHITELIST` | variable | unset | Optional override of the whitelist switch (`true`/`false`). Unset = use the switch in Gilded (`import_settings`). |
+| `TSM_IMPORT_BLIZZARD` | variable | unset (off) | Set to `true` to enable the Blizzard auction import. TSM imports run regardless. |
 
 ### Scheduler (Cloudflare Workers, free)
 
-The Worker in `scheduler` dispatches the workflow on `main` every 30 minutes, at :00 and :30 UTC
-(`*/30 * * * *`). The poll checks for a newer snapshot; it does not change Blizzard's refresh interval.
+The Worker in `scheduler` dispatches the workflow on `main` at 00:00, 02:00, 04:00, and so on (UTC)
+(`0 */2 * * *`). The poll checks for a newer snapshot.
 Publishing `{ "body": { "action": "import-prices" } }`
 to `trigger-queue` also dispatches an immediate run. GitHub runs importer on its free standard runner; database
 connection string stays in GitHub. No public Worker endpoint is needed.
@@ -62,7 +63,7 @@ connection string stays in GitHub. No public Worker endpoint is needed.
 ## Hosting (free): Neon
 
 [Neon](https://neon.tech)'s free plan (no credit card) includes 1 GB of storage per project. Postgres is reachable from anywhere over TLS,
-and compute scales to zero when idle, which is fine for a job that runs every 30 minutes.
+and compute scales to zero when idle, which is fine for a job that runs every two hours.
 
 1. Create a Neon project (pick an EU region, e.g. Frankfurt), or run `neon init` in the repo root. It writes `DATABASE_URL` and
    `DATABASE_URL_UNPOOLED` to the git-ignored `.env.local`.
@@ -107,8 +108,8 @@ is the number of rows stored.
 
 `auctions` reads one WoW Forever auction house from the Blizzard Game Data API and stores per-item supply next to the
 TSM data. It needs a free client from https://develop.battle.net (`BLIZZARD_CLIENT_ID`/`BLIZZARD_CLIENT_SECRET`, as
-repository secrets for the scheduled workflow, or in `.env.local` locally). The scheduled workflow runs it after the TSM
-import and skips it when the secrets are missing.
+repository secrets for the scheduled workflow, or in `.env.local` locally). The workflow skips it unless
+`TSM_IMPORT_BLIZZARD` is `true` and both secrets are set. The local `auctions` command does not use this switch.
 
 ```powershell
 dotnet run --project src/TsmDataExtractor -- auctions               # house 111 = EU Normal Alliance
